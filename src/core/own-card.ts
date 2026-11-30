@@ -56,8 +56,12 @@ export type OwnOp =
   | { action: "clear_tagline" }
   | { action: "add_alias"; value: string }
   | { action: "remove_alias"; aliasId: number }
-  /** `pick`: a note on one of their projects that they did not name; it waits for them to pick which. */
-  | { action: "add_memo"; projectId: number | null; projectName: string | null; text: string; pick?: true }
+  /**
+   * `pick`: a note on one of their projects that they did not name; it waits for them to pick which. `source` and
+   * `sourceMsgId`: a note worded from one of the latest messages a «закинь это» may mean, which waits for them to pick
+   * that message.
+   */
+  | { action: "add_memo"; projectId: number | null; projectName: string | null; text: string; pick?: true; source?: number; sourceMsgId?: number }
   | { action: "remove_memo"; memoId: number; projectName: string | null }
   | { action: "set_zone"; zone: string; place: string }
   | { action: "clear_zone" }

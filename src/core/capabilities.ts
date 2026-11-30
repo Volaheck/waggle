@@ -127,6 +127,13 @@ export const CAPABILITIES = {
     limits: "a note is kept only when its words come from its source",
     shipped: "2026-11-13",
   },
+  notesFromRecent: {
+    name: "A note of «это» from the latest messages",
+    does: "asked to save «это» into notes in reply to no message, you offer the latest messages it may mean (your latest answer, their own message, someone else's), each with the notes it would give, and save those of the one they tap",
+    how: "«закинь это в заметки» without replying to anything, then a tap on one of the offered",
+    limits: "only messages of the last half hour and of the same topic, never a forward, a request to you or anything of a member who stopped your collecting; nothing is saved without their tap",
+    shipped: "2026-11-30",
+  },
   catalog: {
     name: "The project catalog and its rating",
     does: "you keep the catalog of members' projects, rated by what people actually do and say about them (feedback, usage, contributions, releases) and by 👍 votes",

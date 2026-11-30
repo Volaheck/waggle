@@ -819,6 +819,149 @@ describe.skipIf(!DATABASE_URL)("changing one's own card from the chat", () => {
     expect(await sql`SELECT 1 FROM memos WHERE chat_id = ${chat} AND text = 'идея: экспорт в PDF'`).toHaveLength(1);
   });
 
+  it("offers the latest messages a «закинь это» replying to nothing may mean, each with its notes, and saves the one its sender taps", async () => {
+    const chat = await newChat();
+    const bob = await member(chat, "Bob");
+    const kit = await member(chat, "Kit");
+    const quiet = await member(chat, "Quiet");
+    await setOptOut(sql, quiet.id, true, chat);
+    // Before the request: Bob had an idea, then asked the bot, which answered him and later posted a receipt to him; Kit
+    // had an idea too, and so did a member who opted out.
+    await say(chat, bob, "Идея: экспорт в PDF для бухгалтерии раз в месяц");
+    const question = await say(chat, bob, "@waggle_test_bot что посоветуешь для экспорта отчётов?");
+    await saveBotMessage(sql, { chatId: chat, msgId: ++nextMsgId, sentAt: new Date(), text: "Экспорт отчётов в CSV и поиск по истории раз в шесть часов", replyToMsgId: question.message_id });
+    const receipt = ++nextMsgId;
+    await saveBotMessage(sql, { chatId: chat, msgId: receipt, sentAt: new Date(), text: "✏️ Твоя карточка: стек: + Rust, и ещё пара слов сверху", replyToMsgId: question.message_id });
+    await sql`INSERT INTO self_edits (chat_id, msg_id, user_id, tg_id, kind, status, receipt_msg_id) VALUES (${chat}, ${question.message_id}, ${bob.id}, ${bob.tg.id}, 'edit', 'applied', ${receipt})`;
+    await say(chat, kit, "Можно ещё тёмную тему для админки сделать, давно просят");
+    await say(chat, quiet, "секретный план захвата мира через тёмную тему");
+    const asked = await run(chat, bob, "@waggle_test_bot закинь это в заметки", [
+      { kind: "edit", also_asks: false, ops: [{ action: "add_note", field: null, ref: null, value: null }] },
+      { ref: null, notes: ["экспорт отчётов в CSV"] },
+      { ref: null, notes: ["экспорт в PDF для бухгалтерии"] },
+      { ref: null, notes: ["тёмную тему для админки"] },
+    ]);
+    expect(asked.parser.prompts).toHaveLength(4);
+    expect(asked.parser.prompts[1]).toContain('<they_point_at from="you, the bot">');
+    expect(asked.parser.prompts[2]).toContain('<they_point_at from="themselves">');
+    expect(asked.parser.prompts[3]).toContain('<they_point_at from="another member">');
+    for (const prompt of asked.parser.prompts) expect(prompt).not.toContain("секретный");
+    expect(asked.sent[0]!.text).toBe(
+      [
+        "📝 Что из этого закинуть в заметки? Выбрать может только автор запроса.",
+        "1. мой ответ:\n+ заметка: «экспорт отчётов в CSV»",
+        "2. твоё сообщение:\n+ заметка: «экспорт в PDF для бухгалтерии»",
+        "3. сообщение выше:\n+ заметка: «тёмную тему для админки»",
+      ].join("\n"),
+    );
+    expect(asked.sent[0]!.text).not.toContain("давно просят");
+    const request = await requestOf(chat, asked.message.message_id);
+    expect(request.status).toBe("proposed");
+    expect(asked.sent[0]!.markup!.inline_keyboard.map((row) => row[0]!.callback_data)).toEqual([
+      `se:src:${request.id}:0`,
+      `se:src:${request.id}:1`,
+      `se:src:${request.id}:2`,
+      `se:no:${request.id}`,
+    ]);
+    expect(asked.answered).toEqual([]);
+    expect(await sql`SELECT 1 FROM memos WHERE chat_id = ${chat}`).toHaveLength(0);
+
+    // Only Bob picks, and one at a time: a confirmation of all of them at once is no pick.
+    const press = fakeButtons();
+    const [stored] = await sql<{ receipt_msg_id: number }[]>`SELECT receipt_msg_id FROM self_edits WHERE id = ${request.id}`;
+    expect((await press(kit.tg, `se:src:${request.id}:2`, chat, stored!.receipt_msg_id)).toasts).toEqual(["That's not your request"]);
+    expect((await press(bob.tg, `se:ok:${request.id}`, chat, stored!.receipt_msg_id)).edits).toEqual([]);
+    const picked = await press(bob.tg, `se:src:${request.id}:1`, chat, stored!.receipt_msg_id);
+    expect(picked.edits[0]!.text).toContain("экспорт в PDF для бухгалтерии");
+    expect(picked.edits[0]!.markup!.inline_keyboard[0]![0]!.callback_data).toBe(`se:undo:${request.id}`);
+    expect(await sql`SELECT user_id, project_id, text FROM memos WHERE chat_id = ${chat}`).toEqual([{ user_id: bob.id, project_id: null, text: "экспорт в PDF для бухгалтерии" }]);
+    expect((await press(bob.tg, `se:src:${request.id}:0`, chat, stored!.receipt_msg_id)).edits).toEqual([]);
+    expect(await sql`SELECT 1 FROM memos WHERE chat_id = ${chat}`).toHaveLength(1);
+    // Its Undo takes the note back, as any other.
+    await press(bob.tg, `se:undo:${request.id}`, chat, stored!.receipt_msg_id);
+    expect(await sql`SELECT 1 FROM memos WHERE chat_id = ${chat}`).toHaveLength(0);
+  });
+
+  it("offers nothing of another topic, a forward, a request to the bot or a message without text, and keeps a pick to what is still there", async () => {
+    const chat = await newChat();
+    const bob = await member(chat, "Bob");
+    const kit = await member(chat, "Kit");
+    const said = async (user: User, words: string, extra: { threadId?: number; isForward?: boolean; replyToBot?: boolean } = {}) => {
+      const msgId = ++nextMsgId;
+      await saveMessage(sql, { chatId: chat, msgId, userId: user.id, sentAt: new Date(), text: words, replyToMsgId: null, isForward: extra.isForward ?? false, forwardSource: null, mediaType: null, threadId: extra.threadId ?? null, replyToBot: extra.replyToBot ?? false });
+      return msgId;
+    };
+    // Kit's idea comes first: each message after it is the latest of his, and none of them may be offered instead.
+    const kits = await said(kit, "Тёмная тема для админки нужна, это точно");
+    await said(kit, "Ночные сборки для мобильной версии давно пора включить", { threadId: 7 });
+    await said(kit, "Пересланный план от другого человека про редизайн лендинга", { isForward: true });
+    await said(kit, "а если в PDF, какую библиотеку для отчётов взять?", { replyToBot: true });
+    await said(kit, "@waggle_test_bot напомни мне в пятницу отправить резюме");
+    const asked = await run(chat, bob, "@waggle_test_bot закинь это в заметки", [{ kind: "unclear", also_asks: false, ops: [] }, { ref: null, notes: ["тёмная тема для админки"] }]);
+    expect(asked.parser.prompts).toHaveLength(2);
+    expect(asked.parser.prompts[1]).toContain("Тёмная тема для админки нужна");
+    for (const absent of ["Ночные сборки", "Пересланный", "какую библиотеку", "резюме"]) expect(asked.parser.prompts.join("\n"), absent).not.toContain(absent);
+    // In another topic, the same request finds only that topic's message.
+    const inTopic = await run(chat, bob, "@waggle_test_bot закинь это в заметки", [{ kind: "unclear", also_asks: false, ops: [] }, { ref: null, notes: ["ночные сборки для мобильной версии"] }], undefined, {
+      is_topic_message: true,
+      message_thread_id: 7,
+    } as Partial<Message>);
+    expect(inTopic.parser.prompts[1]).toContain("Ночные сборки для мобильной версии");
+    // A reply to a message with no text in it is no «это» to look for elsewhere: the answer asks, as before.
+    const photo = { reply_to_message: { message_id: kits, date: 0, chat: { id: chat, type: "supergroup", title: "Hive" }, from: kit.tg, photo: [] } } as unknown as Partial<Message>;
+    const underPhoto = await run(chat, bob, "@waggle_test_bot закинь это в заметки", { kind: "unclear", also_asks: false, ops: [] }, undefined, photo);
+    expect(underPhoto.parser.prompts).toHaveLength(1);
+    expect(underPhoto.sent).toEqual([]);
+    // Taking a note off, or a question about one, is no note to look for.
+    for (const words of ["@waggle_test_bot сохранил не то, удали это из заметки", "@waggle_test_bot что думаешь про это в заметках?"]) {
+      const other = await run(chat, bob, words, { kind: "unclear", also_asks: false, ops: [] });
+      expect(other.parser.prompts, words).toHaveLength(1);
+      expect(other.sent, words).toEqual([]);
+    }
+    // Kit stops the bot's collecting before Bob taps: his words are gone, and so is the pick.
+    const request = await requestOf(chat, asked.message.message_id);
+    const [stored] = await sql<{ receipt_msg_id: number }[]>`SELECT receipt_msg_id FROM self_edits WHERE id = ${request.id}`;
+    await setOptOut(sql, kit.id, true, chat);
+    expect(await sql`SELECT btrim(text) = '' AS gone FROM messages WHERE chat_id = ${chat} AND msg_id = ${kits}`).toEqual([{ gone: false }]);
+    expect((await fakeButtons()(bob.tg, `se:src:${request.id}:0`, chat, stored!.receipt_msg_id)).edits).toEqual([]);
+    expect(await sql`SELECT 1 FROM memos WHERE chat_id = ${chat}`).toHaveLength(0);
+  });
+
+  it("asks which project the notes of a picked message go on when the request named none", async () => {
+    const chat = await newChat();
+    const bob = await member(chat, "Bob");
+    const beacon = (await addUserProject(sql, { chatId: chat, name: "Beacon", actorUserId: bob.id })).project;
+    await addUserProject(sql, { chatId: chat, name: "Lantern", actorUserId: bob.id });
+    await say(chat, bob, "Идея: экспорт в PDF для бухгалтерии раз в месяц");
+    const asked = await run(chat, bob, "@waggle_test_bot закинь это в заметки проекта", [{ kind: "unclear", also_asks: false, ops: [] }, { ref: "p?", notes: ["экспорт в PDF для бухгалтерии"] }]);
+    expect(asked.sent[0]!.text).toContain("(к какому проекту, спрошу после выбора)");
+    const request = await requestOf(chat, asked.message.message_id);
+    const [stored] = await sql<{ receipt_msg_id: number }[]>`SELECT receipt_msg_id FROM self_edits WHERE id = ${request.id}`;
+    const press = fakeButtons();
+    const picked = await press(bob.tg, `se:src:${request.id}:0`, chat, stored!.receipt_msg_id);
+    expect(picked.edits[0]!.text).toMatch(/^📝 К какому проекту записать\?/);
+    expect(picked.edits[0]!.markup!.inline_keyboard.flat().map((button) => button.callback_data)).toContain(`se:to:${request.id}:${beacon.id}`);
+    expect(await sql`SELECT 1 FROM memos WHERE chat_id = ${chat}`).toHaveLength(0);
+    await press(bob.tg, `se:to:${request.id}:${beacon.id}`, chat, stored!.receipt_msg_id);
+    expect(await sql`SELECT project_id, text FROM memos WHERE chat_id = ${chat}`).toEqual([{ project_id: beacon.id, text: "экспорт в PDF для бухгалтерии" }]);
+  });
+
+  it("reads «это» replying to nothing as a note to pick however it was read, and asks what to save when there is nothing to offer", async () => {
+    const chat = await newChat();
+    const bob = await member(chat, "Bob");
+    const empty = await run(chat, bob, "@waggle_test_bot закинь это в заметки", { kind: "unclear", also_asks: false, ops: [] });
+    expect(empty.sent).toEqual([]);
+    expect(empty.cardChanges[0]).toContain("but the bot could not tell what; ask in one short line for just what is missing");
+    await say(chat, bob, "Идея: экспорт в PDF для бухгалтерии раз в месяц");
+    const offered = await run(chat, bob, "@waggle_test_bot закинь это в заметки", [{ kind: "unclear", also_asks: false, ops: [] }, { ref: null, notes: ["экспорт в PDF для бухгалтерии"] }]);
+    expect(offered.sent[0]!.text).toMatch(/^📝 (Что из этого закинуть в заметки|Which of these goes into notes)/);
+    expect(offered.sent[0]!.text).toContain("экспорт в PDF для бухгалтерии");
+    // A worded note that is not in its message offers nothing.
+    const madeUp = await run(chat, bob, "@waggle_test_bot закинь это в заметки", [{ kind: "unclear", also_asks: false, ops: [] }, { ref: null, notes: ["переписать бота на Haskell"] }]);
+    expect(madeUp.sent).toEqual([]);
+    expect(madeUp.cardChanges[0]).toContain("but the bot could not tell what");
+  });
+
   it("asks which project the notes go on when nothing tells, and puts them where their author taps", async () => {
     const chat = await newChat();
     const bob = await member(chat, "Bob");

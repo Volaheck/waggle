@@ -49,6 +49,7 @@ import { getUser, type User } from "../core/users.js";
 import { chatWishes, MAX_CHAT_WISHES, MAX_OWN_WISHES, MAX_WISH_CHARS, WISH_SCOPES, wishKey, type Wish, type WishScope } from "../core/wishes.js";
 import { localTimeOf, zoneLabel, zoneName } from "../core/zones.js";
 import { chatBudgetUsd } from "../worker/scheduler.js";
+import { skippedMessageIds } from "../worker/batch.js";
 import { realReply, type BotContext } from "./kit.js";
 import { askLine, proposeProjectAsks, type ProjectAsk } from "./project-asks.js";
 import {
@@ -125,6 +126,16 @@ const RECALL_CUE =
   /вспомн|помнишь|помниш|запомнил|собери|собрать|перечисл|подыто|итог|что я (?:хотел|просил|говорил|предлагал)|что мы (?:решили|обсудили|обсуждали|наметили)|(?:всё|все),? что|\b(?:recall|remember|list|sum(?:marize| up)|what (?:i|we) (?:asked|wanted|said|decided|discussed))\b/iu;
 /** Words for notes: a request with them and a recall word is to save what the bot recalls, however it was read. */
 const NOTES_CUE = /заметк|бэклог|\b(?:notes?|backlog)\b/iu;
+/** Words that point at something said before: «закинь это в заметки» that replies to nothing means a message above. */
+const POINTS_AT = /(?<!\p{L})(?:это|этот|эту|этого|эти|то|того|его|вот это|вот то)(?!\p{L})|\b(?:this|that|these|those|it)\b/iu;
+/** Words that ask to keep something, and words that ask to take something off, which such a request never is. */
+const SAVE_CUE = /закин|(?<!\p{L})кинь|скин|запиш|запис|добав|сохран|занес|полож|\b(?:save|add|put|keep|jot)\b/iu;
+const REMOVE_CUE = /удал|убер|убра|сотр|стер|\b(?:remove|delete|drop|erase)\b/iu;
+/** How far back a message such a «это» may mean is looked for, and how many of them are offered. */
+const SOURCE_MINUTES = 30;
+const MAX_SOURCES = 3;
+/** A message worth a note has some words of its own. */
+const SOURCE_LETTERS = 12;
 /** The word for a project: a request to merge that names no project still says it is about projects («слей эти проекты»). */
 const PROJECT_WORD = /(?<!\p{L})проект|\bprojects?\b/iu;
 /** Words for a card or an account: merge words beside them («убери дубль у Кита в карточке») are about that card. */
@@ -484,6 +495,11 @@ const TEXTS: Record<Language, Record<string, string>> = {
     expired: "Время вышло, попроси ещё раз.",
     notYours: "Это не твой запрос",
     whichProject: "📝 К какому проекту записать? Выбрать может только автор запроса.",
+    whichSource: "📝 Что из этого закинуть в заметки? Выбрать может только автор запроса.",
+    sourceBot: "мой ответ",
+    sourceSelf: "твоё сообщение",
+    sourceMember: "сообщение выше",
+    projectLater: "(к какому проекту, спрошу после выбора)",
     zone: "пояс",
     zoneNow: "у тебя сейчас",
     askCity: "🕐 {place}: это {zones}. В каком ты городе? Ответь на это сообщение, и я поставлю пояс.",
@@ -534,6 +550,11 @@ const TEXTS: Record<Language, Record<string, string>> = {
     expired: "Too late, ask again.",
     notYours: "That's not your request",
     whichProject: "📝 Which project is it for? Only the author of the request can pick.",
+    whichSource: "📝 Which of these goes into notes? Only the author of the request can pick.",
+    sourceBot: "my answer",
+    sourceSelf: "your message",
+    sourceMember: "the message above",
+    projectLater: "(which project it goes on, I'll ask once you pick)",
     zone: "time zone",
     zoneNow: "your time now",
     askCity: "🕐 {place} spans {zones}. Which city are you in? Reply to this message and I'll set your zone.",
@@ -1678,6 +1699,61 @@ export type PointedAt = Pick<Pointed, "author" | "text">;
 
 const POINTED_AT_FROM = { bot: "you, the bot", member: "another member", self: "themselves" } as const;
 
+/** A message a «закинь это» that replies to nothing may mean. */
+export interface NoteSource extends PointedAt {
+  msgId: number;
+}
+
+/**
+ * The messages a «закинь это» that replies to nothing may mean, the likeliest first: the bot's latest answer, the
+ * sender's own latest message and the latest one of someone else, each with words of its own, of the last half hour and
+ * of the request's own topic. Never a forward (whose author is not who sent it), a question or a request to the bot, a
+ * message the model refused, nor the bot's receipts, uninvited lines or delivered reminders; nothing of a member who
+ * stopped its collecting.
+ */
+export async function noteSources(
+  sql: Sql,
+  request: { chatId: number; userId: number; msgId: number; thread: number | null },
+  botUsername: string,
+): Promise<NoteSource[]> {
+  const skipped = await skippedMessageIds(sql, request.chatId);
+  const rows = await sql<{ msg_id: number; user_id: number | null; from_bot: boolean; text: string; to_user: number | null; aside: boolean }[]>`
+    SELECT m.msg_id, m.user_id, m.from_bot, m.text, r.user_id AS to_user,
+           m.is_forward OR m.reply_to_bot OR EXISTS (
+             SELECT 1 FROM self_edits q WHERE q.chat_id = m.chat_id AND q.msg_id = m.msg_id AND q.kind <> 'not_a_request'
+           ) AS aside
+    FROM messages m
+    LEFT JOIN messages r ON r.chat_id = m.chat_id AND r.msg_id = m.reply_to_msg_id
+    LEFT JOIN members mem ON mem.chat_id = m.chat_id AND mem.user_id = m.user_id
+    WHERE m.chat_id = ${request.chatId} AND m.msg_id < ${request.msgId} AND m.thread_id IS NOT DISTINCT FROM ${request.thread}::bigint
+      AND m.sent_at > now() - make_interval(mins => ${SOURCE_MINUTES})
+      AND btrim(m.text) <> '' AND (m.from_bot OR NOT coalesce(mem.opted_out, false))
+      AND m.msg_id <> ALL(${skipped}::bigint[])
+      AND NOT EXISTS (SELECT 1 FROM self_edits s WHERE s.chat_id = m.chat_id AND s.receipt_msg_id = m.msg_id)
+      AND NOT EXISTS (SELECT 1 FROM project_asks a WHERE a.chat_id = m.chat_id AND a.receipt_msg_id = m.msg_id)
+      AND NOT EXISTS (SELECT 1 FROM interjections i WHERE i.chat_id = m.chat_id AND i.msg_id = m.msg_id)
+      AND NOT EXISTS (SELECT 1 FROM reminders d WHERE d.chat_id = m.chat_id AND d.chat_msg_id = m.msg_id)
+    ORDER BY m.msg_id DESC LIMIT 50`;
+  const mention = new RegExp(`@${botUsername}(?![\\w])`, "iu");
+  const worded = (text: string) => (text.replace(mention, "").match(/\p{L}/gu)?.length ?? 0) >= SOURCE_LETTERS;
+  const said = (row: (typeof rows)[number]) => !row.from_bot && !row.aside && !mention.test(row.text) && worded(row.text);
+  const picked = [
+    rows.find((row) => row.from_bot && row.to_user !== null && worded(row.text)),
+    rows.find((row) => said(row) && row.user_id === request.userId),
+    rows.find((row) => said(row) && row.user_id !== null && row.user_id !== request.userId),
+  ];
+  const authors = ["bot", "self", "member"] as const;
+  return picked.flatMap((row, index) => (row ? [{ msgId: row.msg_id, author: authors[index]!, text: row.text }] : [])).slice(0, MAX_SOURCES);
+}
+
+/** Whether a message a note was worded from is still there to keep it: its words not cleared, its author not opted out. */
+async function sourceKept(sql: Sql, chatId: number, msgId: number): Promise<boolean> {
+  const [kept] = await sql`
+    SELECT 1 FROM messages m LEFT JOIN members mem ON mem.chat_id = m.chat_id AND mem.user_id = m.user_id
+    WHERE m.chat_id = ${chatId} AND m.msg_id = ${msgId} AND btrim(m.text) <> '' AND (m.from_bot OR NOT coalesce(mem.opted_out, false))`;
+  return Boolean(kept);
+}
+
 export function parserPrompt(
   ownWords: string[],
   card: OwnCard,
@@ -2135,7 +2211,9 @@ export function createSelfEdits(deps: SelfEditDeps): SelfEdits {
     // whatever else the reading could not tell.
     const recalling = RECALL_CUE.test(asked);
     const waiting = reading?.ops.some(waitsForAnswer) ?? false;
-    const noteToWord = reading?.kind === "unclear" && (recalling || pointed !== undefined) && (waiting || (reading.ops.length === 0 && NOTES_CUE.test(asked)));
+    const pointsUp = POINTS_AT.test(asked) && SAVE_CUE.test(asked) && !REMOVE_CUE.test(asked);
+    const noteToWord =
+      reading?.kind === "unclear" && (recalling || pointed !== undefined || pointsUp) && (waiting || (reading.ops.length === 0 && NOTES_CUE.test(asked)));
     const result =
       reading && noteToWord
         ? { ...reading, kind: "edit" as const, ops: waiting ? reading.ops : [{ action: "add_note" as const, field: null, ref: recalling ? PICK_REF : null, value: null }] }
@@ -2360,7 +2438,35 @@ export function createSelfEdits(deps: SelfEditDeps): SelfEdits {
         const ops = [...rest, ...worded.data.notes.map((value) => ({ action: "add_note" as const, field: null, ref, value }))].slice(0, MAX_OPS);
         if (ops.length) return carryOut({ ...result, ops }, pointed.text, false);
       } else if (rest.length) return carryOut({ ...result, ops: rest }, undefined, false);
-      // A note without its text, with nothing to recall or point at: what is missing is asked in the answer.
+      // A note without its text, with nothing to recall and replying to no message at all: the latest messages it may
+      // mean are offered, each worded into its notes beforehand, and the one its sender taps goes in. The preview shows
+      // the notes, never another member's words as they were. With none, the answer asks what to save.
+      const thread = message.is_topic_message ? (message.message_thread_id ?? null) : null;
+      const sources = realReply(message) ? [] : await noteSources(sql, { chatId, userId: user.id, msgId: message.message_id, thread }, question.me.username);
+      const wordings = await Promise.all(sources.map((source) => wordNotes(NOTES_FROM_POINTED_SYSTEM_PROMPT, notesFromPointedPrompt(words.slice(0, 1), card, source, deps.botNames()))));
+      const choices: { source: NoteSource; ops: Extract<OwnOp, { action: "add_memo" }>[]; lines: string[] }[] = [];
+      for (const [index, source] of sources.entries()) {
+        const worded = wordings[index]!;
+        if (!worded.ok || worded.data.notes.length === 0) continue;
+        const ref = named ? target : worded.data.ref;
+        const request = { ...result, ops: worded.data.notes.map((value) => ({ action: "add_note" as const, field: null, ref, value })) };
+        const resolved = await resolveOps(sql, subject, card, request, words.join("\n"), deps.botNames(), language, questionText(message, question.me), (places) => deps.zonesOf(places, chatId), source.text, mayAskForChat);
+        const ops = resolved.ops.flatMap((op) => (op.action === "add_memo" ? [{ ...op, source: choices.length, sourceMsgId: source.msgId }] : []));
+        if (ops.length) choices.push({ source, ops, lines: resolved.lines });
+      }
+      if (choices.length) {
+        const label = { bot: texts.sourceBot!, self: texts.sourceSelf!, member: texts.sourceMember! };
+        // A quoted @username would tag its owner: a word joiner after the @ keeps it a plain word.
+        const untagged = (html: string) => html.replace(/@(?=\w)/g, "@\u2060");
+        const lines = choices.map((choice, index) =>
+          untagged(`${index + 1}. ${label[choice.source.author]}:\n${[...choice.lines, ...(choice.ops.some((op) => op.pick) ? [texts.projectLater!] : [])].join("\n")}`),
+        );
+        const buttons = choices.map((choice, index) => [InlineKeyboard.text(untagged(`${index + 1}. ${truncate(choice.ops[0]!.text, 40)}`), `se:src:${id}:${index}`)]);
+        const sent = await reply(api, question, `${texts.whichSource}\n${lines.join("\n")}`, InlineKeyboard.from([...buttons, [InlineKeyboard.text(texts.no!, `se:no:${id}`)]]));
+        await done("edit", "proposed", { plan: choices.flatMap((choice) => choice.ops), receipt: sent.message_id });
+        log(`[self-edit] chat ${chatId}: msg ${message.message_id} asked for a note of «это» replying to nothing; offered ${choices.length} of the latest messages`);
+        return void (result.also_asks && answer(`${NOTHING_CHANGED} yet: the bot asked them which of the latest messages goes into notes, with a button for each`));
+      }
       log(`[self-edit] chat ${chatId}: msg ${message.message_id} asked for a note without its text; the answer asks what to save`);
       await done("unclear", "answered");
       return answer(UNCLEAR);
@@ -2487,7 +2593,7 @@ export function registerSelfEdits(
     return { request, subject: subjectOf(user, request.chat_id, ctx.from), language: await chatLanguage(sql, request.chat_id) };
   };
 
-  bot.callbackQuery(/^se:(ok|no|undo|redo|to):(\d+)(?::(\d+))?$/, async (ctx) => {
+  bot.callbackQuery(/^se:(ok|no|undo|redo|to|src):(\d+)(?::(\d+))?$/, async (ctx) => {
     const found = await load(ctx, Number(ctx.match[2]));
     if (!found) return;
     const { request, subject, language } = found;
@@ -2500,7 +2606,57 @@ export function registerSelfEdits(
       if (taken) await ctx.editMessageText(escapeHtml(texts.kept!), { parse_mode: "HTML" }).catch(() => {});
       return;
     }
+    if (action === "src") {
+      // A pick of one of the latest messages saves the notes worded from it, and they become the request's plan; a
+      // plan of such messages takes nothing but such a pick.
+      const index = Number(ctx.match[3]);
+      const tagged = (request.plan ?? []).flatMap((op) => (op.action === "add_memo" && op.source === index ? [op] : []));
+      const chosen = tagged.map((op): Extract<OwnOp, { action: "add_memo" }> => ({
+        action: "add_memo",
+        projectId: op.projectId,
+        projectName: op.projectName,
+        text: op.text,
+        ...(op.pick ? { pick: true as const } : {}),
+      }));
+      if (chosen.length === 0 || request.status !== "proposed") return ctx.answerCallbackQuery({ text: texts.cannotReturn });
+      // The message the notes were worded from must still be there: its words not cleared, its author not opted out.
+      const from = tagged[0]!.sourceMsgId;
+      if (from === undefined || !(await sourceKept(sql, request.chat_id, from))) return ctx.answerCallbackQuery({ text: texts.cannotReturn });
+      // Notes on a project they did not name wait for them to pick which, as any other such notes do.
+      if (chosen.some((op) => op.pick)) {
+        const projects = await sql<{ id: number; name: string }[]>`
+          SELECT p.id, p.name FROM projects p JOIN project_members pm ON pm.project_id = p.id
+          WHERE p.chat_id = ${request.chat_id} AND NOT p.hidden AND pm.user_id = ${request.user_id} ORDER BY p.id`;
+        const [picked] = await sql`UPDATE self_edits SET plan = ${sql.json(chosen as never)} WHERE id = ${request.id} AND status = 'proposed' RETURNING id`;
+        if (!picked || projects.length === 0) return ctx.answerCallbackQuery({ text: texts.cannotReturn });
+        await ctx.answerCallbackQuery();
+        await ctx
+          .editMessageText(fitted(`${texts.whichProject}\n${chosen.map((op) => `+ ${quote(op.text)}`).join("\n")}`), { parse_mode: "HTML", reply_markup: projectButtons(projects, request.id, texts) })
+          .catch(() => {});
+        return;
+      }
+      const stillFresh = request.created_at.getTime() > Date.now() - UNDO_HOURS * 3_600_000;
+      const plan = stillFresh ? await stillValid(sql, subject, chosen, deps.botNames(), mayAskForChat) : [];
+      const outcome: Outcome = !stillFresh
+        ? { status: "expired" }
+        : plan.length === 0
+          ? { status: "cannotReturn" }
+          : await settle(sql, request.id, () => applyOwnOps(sql, subject, plan, askedIn(request), request.id, "proposed", true));
+      if (outcome.status !== "applied") return ctx.answerCallbackQuery({ text: outcome.status === "alreadyBack" ? texts.alreadyDone : texts[outcome.status] });
+      await ctx.answerCallbackQuery();
+      await ctx
+        .editMessageText(fitted(receiptOf(subject, outcome.applied, language)), {
+          parse_mode: "HTML",
+          reply_markup: new InlineKeyboard().text(texts.undo!, `se:undo:${request.id}`),
+          link_preview_options: { is_disabled: true },
+        })
+        .catch(() => {});
+      log(`[self-edit] chat ${request.chat_id}: user ${subject.userId} picked the message their notes come from`);
+      return;
+    }
     if (action === "ok" || action === "to") {
+      // A plan of the latest messages to pick from takes no confirmation of all of them at once.
+      if ((request.plan ?? []).some((op) => op.action === "add_memo" && op.source !== undefined)) return ctx.answerCallbackQuery({ text: texts.cannotReturn });
       // A pick of a project puts the notes waiting for it there; it must be one the sender is an author of, and a
       // plan with notes waiting for a project takes nothing but such a pick.
       const waiting = (request.plan ?? []).some((op) => op.action === "add_memo" && op.pick);

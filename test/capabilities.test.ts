@@ -73,6 +73,7 @@ describe("what the bot can and cannot do", () => {
       timeZones: "2026-11-10",
       notes: "2026-11-10",
       notesFromMessages: "2026-11-13",
+      notesFromRecent: "2026-11-30",
       catalog: "2026-11-09",
       projectEdits: "2026-11-12",
       projectAsks: "2026-11-30",
