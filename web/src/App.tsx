@@ -1326,6 +1326,8 @@ interface RepoView {
   full_name: string | null;
   url?: string;
   archived?: boolean;
+  /** Its stars on GitHub, as of the reading. */
+  stars?: number | null;
   pushed_at?: string | null;
   /** The latest commit on the default branch that no bot made. */
   committed_at?: string | null;
@@ -1367,6 +1369,11 @@ function RepoSection({ repo, hint, index, timeZone }: { repo: RepoView; hint: Re
         ) : (
           <>
             <div className="repo-meta">
+              {repo.stars != null && (
+                <span>
+                  ★ <b>{repo.stars}</b>
+                </span>
+              )}
               <span>
                 Last commit <b>{repo.committed_at ? day(repo.committed_at) : "—"}</b>
               </span>

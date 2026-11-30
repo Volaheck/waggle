@@ -75,6 +75,7 @@ describe("what the bot can and cannot do", () => {
       notesFromMessages: "2026-11-13",
       catalog: "2026-11-09",
       projectEdits: "2026-11-12",
+      projectAsks: "2026-11-30",
       projectMerges: "2026-11-09",
       repos: "2026-11-23",
       reminders: "2026-11-12",
@@ -107,11 +108,12 @@ describe("what the bot can and cannot do", () => {
     expect(CAPABILITIES.notes.limits).toContain(`${MAX_MEMO_CHARS} characters a note`);
   });
 
-  it("merges duplicate projects in the clean-up and in the Mini App, and nowhere in the chat", () => {
+  it("merges duplicate projects in the clean-up, in the chat on an author's tap and in the Mini App", () => {
     expect(CAPABILITIES.projectMerges.does).toContain("the weekly clean-up merges duplicate catalog entries on its own");
     expect(CAPABILITIES.projectMerges.how).toContain('"A duplicate of"');
-    expect(CAPABILITIES.projectMerges.limits).toContain("only an author of both projects or a bot owner, and only in the Mini App");
-    expect(CAPABILITIES.projectEdits.limits).toContain("renaming, merging and deleting a project are done in the Mini App");
+    expect(CAPABILITIES.projectMerges.limits).toContain("only an author of both projects, or a bot owner in the Mini App");
+    expect(CAPABILITIES.projectAsks.does).toContain("do it on their tap alone");
+    expect(CAPABILITIES.projectAsks.limits).toContain("a merge can't be undone");
   });
 
   it("quotes members' words in «» and says everything else in English", () => {

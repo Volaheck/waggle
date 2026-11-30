@@ -12,7 +12,7 @@ export const MAX_INLINE_CODE_LINES = 25;
 export const MAX_CODE_FILES = 3;
 export const MAX_CODE_FILE_CHARS = 12_000;
 /** Telegram takes 4,096 characters a message; the rest is a margin. */
-const MAX_MESSAGE_CHARS = 3900;
+export const MAX_MESSAGE_CHARS = 3900;
 
 /** The languages whose code goes out as a file, and the file each becomes: scripts are «script», the rest «snippet». */
 const FILE_NAMES = new Map<string, string>(Object.entries({
@@ -31,6 +31,13 @@ const FILE_NAMES = new Map<string, string>(Object.entries({
   json: "data.json", yaml: "config.yaml", yml: "config.yaml", toml: "config.toml", xml: "data.xml", ini: "config.ini",
   dockerfile: "Dockerfile", docker: "Dockerfile", makefile: "Makefile", make: "Makefile", nginx: "nginx.conf",
   terraform: "main.tf", hcl: "main.tf", proto: "schema.proto", protobuf: "schema.proto",
+  qsharp: "snippet.qs", "q#": "snippet.qs", qs: "snippet.qs", fsharp: "snippet.fs", "f#": "snippet.fs", ocaml: "snippet.ml", erlang: "snippet.erl",
+  nim: "snippet.nim", crystal: "snippet.cr", d: "snippet.d", pascal: "snippet.pas", delphi: "snippet.pas", vb: "snippet.vb", vbnet: "snippet.vb",
+  fortran: "snippet.f90", matlab: "snippet.m", octave: "snippet.m", asm: "snippet.asm", assembly: "snippet.asm", nasm: "snippet.asm",
+  verilog: "snippet.v", vhdl: "snippet.vhd", lisp: "snippet.lisp", scheme: "snippet.scm", racket: "snippet.rkt", elm: "snippet.elm",
+  gdscript: "snippet.gd", glsl: "shader.glsl", hlsl: "shader.hlsl", wgsl: "shader.wgsl", cuda: "snippet.cu", mojo: "snippet.mojo",
+  nix: "default.nix", cmake: "CMakeLists.txt", gradle: "build.gradle", awk: "script.awk", fish: "script.fish", tcl: "script.tcl",
+  bat: "script.bat", batch: "script.bat", cmd: "script.bat",
 }));
 
 /** Fences around words rather than code: what they hold is shown and counted as the answer's words, never sent as a file. */
@@ -87,6 +94,8 @@ export interface AnswerParts {
   prose: string[];
   /** Whether a fence was left open at the end, so the code may have been cut off. */
   unclosed: boolean;
+  /** Its blocks of real code: in a language, and not mostly comments and strings, which count as words. */
+  codeBlocks: number;
 }
 
 type Words = { kind: "words"; text: string };
@@ -203,8 +212,9 @@ export function answerParts(answer: string): AnswerParts {
     built = build();
   }
   const words = assemble(segments.flatMap((segment): Words[] => (segment.kind === "words" ? [segment] : countsAsWords(segment) ? asWords(segment) : []))).text;
-  const prose = blocks.filter((block) => !countsAsWords(block)).flatMap((block) => proseOf(block.code, block.language));
-  return { ...built, words, prose, unclosed };
+  const code = blocks.filter((block) => !countsAsWords(block));
+  const prose = code.flatMap((block) => proseOf(block.code, block.language));
+  return { ...built, words, prose, unclosed, codeBlocks: code.length };
 }
 
 /** Whether the parts are more than one answer sends: a message over Telegram's limit, too many files or too big a one. */

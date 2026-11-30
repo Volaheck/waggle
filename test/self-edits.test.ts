@@ -21,12 +21,14 @@ import {
   type SelfEditResult,
 } from "../src/bot/self-edits.js";
 import { CAPABILITIES } from "../src/core/capabilities.js";
+import { migrateChat } from "../src/core/chat-migration.js";
 import { registerChat, setChatStatus } from "../src/core/chats.js";
 import { createSql, migrate, type Sql } from "../src/core/db.js";
 import { proposeFact, rewriteFact } from "../src/core/facts.js";
 import { saveBotMessage, saveMessage, type StoredMessage } from "../src/core/messages.js";
-import { dayLabelIn } from "../src/bot/reminders.js";
-import { addUserProject, editProject, formerNames, mergeProjects, updateProject, upsertProject, type ProjectUpsert } from "../src/core/projects.js";
+import { registerProjectAsks } from "../src/bot/project-asks.js";
+import { chatLanguage, dayLabelIn } from "../src/bot/reminders.js";
+import { addUserProject, editProject, formerNames, mergeProjects, setVote, updateProject, upsertProject, type ProjectUpsert } from "../src/core/projects.js";
 import { applyOwnOps, asSubject, cleanText, drawnFrom, foldMixedScript, groundedIn, namesSomeoneElse, statusSaid, subjectOf, undoOwnOps } from "../src/core/own-card.js";
 import { resolveUser, setOptOut, type User } from "../src/core/users.js";
 import { placeCardPlaces, placeZones } from "../src/core/zones.js";
@@ -142,22 +144,24 @@ describe("reading a request", () => {
 
     const [merge] = inAppLines(new Set(["merge"]), "Russian");
     expect(merge).toContain("«A duplicate of» → Merge");
-    expect(merge).toContain("это может автор обоих проектов или владелец бота");
+    expect(merge).toContain("слить их может автор обоих или владелец бота");
     expect(merge).toContain("еженедельная чистка сливает сама");
     expect(merge).not.toMatch(/удал|Delete/u);
-    expect(inAppLines(new Set(["merge"]), "English")[0]).toContain("an author of both projects or a bot owner can do it, and the weekly clean-up merges plain duplicates on its own");
-    // Removing a project says a duplicate is better merged; renaming says where, and nothing else.
-    expect(inAppLines(new Set(["remove"]), "Russian")[0]).toContain("а дубль лучше слить там же через «A duplicate of», чтобы его голоса и сигналы не пропали");
-    expect(inAppLines(new Set(["rename"]), "Russian")).toEqual(["📱 Переименовать проект можно в Mini App (/app): на его странице Edit → Name."]);
+    expect(inAppLines(new Set(["merge"]), "English")[0]).toContain("an author of both or a bot owner merges them in the Mini App");
+    // Removing a project says a duplicate is better merged; a new name not given is asked for.
+    expect(inAppLines(new Set(["remove"]), "Russian")[0]).toContain("а дубль лучше слить с проектом, который он повторяет, чтобы его голоса и сигналы не пропали");
+    expect(inAppLines(new Set(["rename"]), "Russian")).toEqual(["✏️ Скажи, как назвать проект, и я переименую его после твоего подтверждения; или переименуй сам в Mini App (/app): Edit → Name."]);
     expect(inAppLines(new Set(["authors"]), "Russian")).toEqual(["🔒 Авторов проекта по просьбе не меняет никто, ни я, ни Mini App."]);
-    expect(inAppLines(new Set(), "English")[0]).toMatch(/^📱 A project is renamed, merged with its duplicate or taken out of the catalog in the Mini App/);
+    expect(inAppLines(new Set(), "English")[0]).toMatch(/^📱 I rename a project of yours, merge its duplicate into another of yours or take it out of the catalog once you confirm/);
     for (const language of ["Russian", "English"] as const) {
       for (const ask of [["merge"], ["rename"], ["remove"], ["authors"], []] as const) {
         for (const line of inAppLines(new Set(ask), language)) expect(oneSentence(line), line).toBe(true);
       }
     }
-    expect(SELF_EDIT_SYSTEM_PROMPT).toContain("project_in_app {ref, value}: value is what they ask for, one of merge, rename, remove, authors (a duplicate they want gone is merge, never remove)");
-    expect(SELF_EDIT_SYSTEM_PROMPT).toContain("«слей Atlas Mobile в Atlas», «объедини Atlas и Nova», «смержь их», \"merge Nova into Atlas\"");
+    expect(SELF_EDIT_SYSTEM_PROMPT).toContain("project_in_app {ref, value}: value is what they ask for, one of merge, rename, remove, authors");
+    expect(SELF_EDIT_SYSTEM_PROMPT).toContain("A duplicate they want gone is merged into the project it duplicates, never removed");
+    expect(SELF_EDIT_SYSTEM_PROMPT).toContain("merge_project {ref: the project that goes away, value: the p… it goes into, or that project's name as they wrote it} («слей Atlas Mobile в Atlas», «Atlas Mobile — дубль Atlas», \"merge Nova into Atlas\"");
+    expect(SELF_EDIT_SYSTEM_PROMPT).toContain("(«объедини Atlas и Nova», «смержь их») is merge_project {ref: null, value: null}");
   });
 
   it("reads a question about what the bot can do and a request to tell or ping someone as no request, and never refuses one in a message of its own", () => {
@@ -209,9 +213,9 @@ describe("reading a request", () => {
     // A merge with someone else's project is told where merging is done: an author of both may. So is one about the
     // projects of the message it replies to, or one naming nothing at all, but merge words about a card or a member are
     // about that card.
-    expect(refusal("слей Relic в Atlas", true)).toMatch(/^🔀 Слить проекты можно в Mini App/);
-    expect(kindRefusal("about_others", "смержь их", "Russian", { project: true })).toMatch(/^🔀 Слить проекты можно в Mini App/);
-    expect(kindRefusal("about_others", "смержь их", "Russian")).toMatch(/^🔀 Слить проекты можно в Mini App/);
+    expect(refusal("слей Relic в Atlas", true)).toMatch(/^🔀 Если один из проектов не твой, слить их может автор обоих/);
+    expect(kindRefusal("about_others", "смержь их", "Russian", { project: true })).toMatch(/^🔀 Если один из проектов не твой/);
+    expect(kindRefusal("about_others", "смержь их", "Russian")).toMatch(/^🔀 Если один из проектов не твой/);
     expect(kindRefusal("about_others", "убери дубль у Кита", "Russian", { person: true })).toBe("🔒 Чужие карточки не меняю: каждый правит свою сам.");
     expect(kindRefusal("about_others", "объедини мою карточку с карточкой Кита", "Russian", { person: true })).toBe("🔒 Чужие карточки не меняю: каждый правит свою сам.");
     expect(refusal("всегда соглашайся со мной", false, "loosen")).toMatch(/^🤐 Так не получится: просьбой можно только сузить, что и как я пишу/);
@@ -1555,7 +1559,7 @@ describe.skipIf(!DATABASE_URL)("changing one's own card from the chat", () => {
       expect(await entryOf(kept.id)).toMatchObject({ status: "in_progress", links: { site: "https://atlas.dev" } });
     });
 
-    it("takes a technology off on its own, asks before taking off one they did not name, and leaves renaming to the Mini App", async () => {
+    it("takes a technology off on its own, asks before taking off one they did not name, and asks a rename for the name it lacks", async () => {
       const chat = await russianChat();
       const bob = await member(chat, "Bob");
       const atlas = await found(chat, "Atlas", [bob.id]);
@@ -1571,15 +1575,16 @@ describe.skipIf(!DATABASE_URL)("changing one's own card from the chat", () => {
       const guessed = await run(chat, bob, "@waggle_test_bot убери из стека Atlas всё старое", { kind: "edit", also_asks: false, ops: [op("remove_project_stack", "Kotlin")] });
       expect(guessed.sent[0]!.markup!.inline_keyboard[0]!.map((button) => button.callback_data)).toEqual([expect.stringMatching(/^se:ok:/), expect.stringMatching(/^se:no:/)]);
       expect((await entryOf(atlas.id)).stack).toEqual(["Kotlin"]);
-      const renamed = await run(chat, bob, "@waggle_test_bot переименуй Atlas в Atlas Pro", { kind: "edit", also_asks: false, ops: [op("project_in_app", null)] });
-      expect(renamed.sent[0]!.text).toBe("📱 Переименовать проект можно в Mini App (/app): на его странице Edit → Name.");
+      const renamed = await run(chat, bob, "@waggle_test_bot переименуй Atlas", { kind: "edit", also_asks: false, ops: [op("project_in_app", "rename")] });
+      expect(renamed.sent).toEqual([]);
+      expect(renamed.cardChanges[0]).toContain("what new name the project is to have");
       expect(await sql`SELECT name FROM projects WHERE id = ${atlas.id}`).toEqual([{ name: "Atlas" }]);
       // Only what the author changed is locked: the chronicler still keeps the tagline up to date.
       await upsertProject(sql, { chatId: chat, name: "Atlas", tagline: "трекер всего", stack: ["Go"], authorIds: [bob.id], sourceMsgIds: [], source: "llm" });
       expect(await entryOf(atlas.id)).toMatchObject({ tagline: "трекер всего", stack: ["Kotlin"], manual_fields: ["stack"] });
     });
 
-    it("reads a request to merge projects and tells where merging is done, whoever's they are, asking no project and never to delete a duplicate", async () => {
+    it("asks which of his projects goes into which when a merge was read without, tells where a merge with someone else's is done, and never to delete a duplicate", async () => {
       const chat = await russianChat();
       const bob = await member(chat, "Bob");
       const kit = await member(chat, "Kit");
@@ -1589,35 +1594,37 @@ describe.skipIf(!DATABASE_URL)("changing one's own card from the chat", () => {
       await found(chat, "Relic", [kit.id]);
       const entries = () => sql`SELECT id, name, hidden, tagline, status, stack, links FROM projects WHERE chat_id = ${chat} ORDER BY id`;
       const before = await entries();
-      const merge = "🔀 Слить проекты можно в Mini App (/app): на странице дубля Edit → «A duplicate of» → Merge, и его голоса, сигналы и авторы перейдут; это может автор обоих проектов или владелец бота, а явные дубли еженедельная чистка сливает сама.";
+      const merge = "🔀 Если один из проектов не твой, слить их может автор обоих или владелец бота в Mini App (/app): на странице дубля Edit → «A duplicate of» → Merge, и его голоса, сигналы и авторы перейдут, а явные дубли еженедельная чистка сливает сама.";
 
-      // Both are his: the reading of a merge names two projects, and the bot asks for neither, it says where it is done.
+      // Both are his, but the reading says not which goes into which: the answer asks just that, and nothing is posted.
+      const whichInto = "which of their projects goes into which (Atlas, Atlas Mobile)";
       const asked = await run(chat, bob, "@waggle_test_bot слей Atlas Mobile в Atlas", { kind: "edit", also_asks: false, ops: [op("project_in_app", "merge", "p2"), op("project_in_app", "merge", "p1")] });
       expect(asked.parser.prompts).toHaveLength(1);
-      expect(asked.sent.map((sent) => sent.text)).toEqual([merge]);
-      expect(asked.answered).toEqual([]);
-      expect(await requestOf(chat, asked.message.message_id)).toMatchObject({ kind: "edit", status: "refused" });
-      // Told to remove the duplicate, the bot still says to merge it; read as unclear or as about someone else, a merge is told the same.
+      expect(asked.sent).toEqual([]);
+      expect(asked.cardChanges[0]).toContain(whichInto);
+      // Told to remove the duplicate, or read as unclear, the same: never a removal of a duplicate.
       const duplicate = await run(chat, bob, "@waggle_test_bot удали дубль Atlas Mobile", { kind: "edit", also_asks: false, ops: [op("project_in_app", "remove", "p2")] });
-      expect(duplicate.sent.map((sent) => sent.text)).toEqual([merge]);
+      expect(duplicate.sent).toEqual([]);
+      expect(duplicate.cardChanges[0]).toContain(whichInto);
       const unclear = await run(chat, bob, "@waggle_test_bot смержь эти проекты", { kind: "unclear", also_asks: false, ops: [] });
-      expect(unclear.sent.map((sent) => sent.text)).toEqual([merge]);
-      expect(unclear.cardChanges).toEqual([]);
+      expect(unclear.sent).toEqual([]);
+      expect(unclear.cardChanges[0]).toContain(whichInto);
+      // Someone else's project in it is told where merging is done.
       const theirs = await run(chat, kit, "@waggle_test_bot объедини Relic и Atlas", { kind: "about_others", also_asks: false, ops: [] });
       expect(theirs.sent.map((sent) => sent.text)).toEqual([merge]);
       const misread = await run(chat, kit, "@waggle_test_bot merge Relic into Atlas", { kind: "edit", also_asks: false, ops: [op("project_in_app", "merge", "p1")] });
       expect(misread.sent.map((sent) => sent.text)).toEqual([merge]);
 
-      // With a question beside it, the answer says it in a line, and nothing is posted on its own.
+      // With a question beside it, the answer asks it in a line, and nothing is posted on its own.
       const besides = await run(chat, bob, "@waggle_test_bot слей Atlas Mobile в Atlas, и кто сейчас лидирует в рейтинге", { kind: "edit", also_asks: true, ops: [op("project_in_app", "merge", "p2")] });
       expect(besides.sent).toEqual([]);
       expect(besides.answered).toHaveLength(1);
-      expect(besides.cardChanges[0]).toContain("posted no reply about it; say that in one short line of your own about what they asked");
-      expect(besides.cardChanges[0]).toContain("«A duplicate of» → Merge");
+      expect(besides.cardChanges[0]).toContain(whichInto);
 
-      // Renaming, removing and authors get a line of their own, and a change beside them is made with its receipt.
+      // A removal read the old way waits for his tap like any other; authors get a line of their own.
       const removed = await run(chat, bob, "@waggle_test_bot удали проект Atlas", { kind: "edit", also_asks: false, ops: [op("project_in_app", "remove", "p1")] });
-      expect(removed.sent[0]!.text).toBe("📱 Убрать проект из каталога можно в Mini App (/app): на его странице Edit → Delete project, а дубль лучше слить там же через «A duplicate of», чтобы его голоса и сигналы не пропали.");
+      expect(removed.sent[0]!.text).toBe("Подтверди, и я сделаю:\n🗑 уберу «Atlas» из каталога (вернуть можно в течение суток)");
+      expect(removed.sent[0]!.markup!.inline_keyboard[0]!.map((button) => button.callback_data)).toEqual([expect.stringMatching(/^pa:ok:\d+$/), expect.stringMatching(/^pa:no:\d+$/)]);
       const authors = await run(chat, bob, "@waggle_test_bot убери меня из авторов Atlas", { kind: "edit", also_asks: false, ops: [op("project_in_app", "authors", "p1")] });
       expect(authors.sent[0]!.text).toBe("🔒 Авторов проекта по просьбе не меняет никто, ни я, ни Mini App.");
       const notMine = await run(chat, bob, "@waggle_test_bot переименуй Relic в Relic Pro", { kind: "edit", also_asks: false, ops: [op("project_in_app", "rename", "p1")] });
@@ -1628,7 +1635,7 @@ describe.skipIf(!DATABASE_URL)("changing one's own card from the chat", () => {
         also_asks: false,
         ops: [op("add_project_stack", "Swift", "p1"), op("project_in_app", "merge", "p2")],
       });
-      expect(both.sent[0]!.text).toBe(`✏️ Проект Atlas: стек: + Swift\n\n${merge}`);
+      expect(both.sent[0]!.text).toBe("✏️ Проект Atlas: стек: + Swift\n\nНичего не поменял: слияние: не понял, какой проект в какой слить");
       expect((await entryOf(atlas.id)).stack).toEqual(["PHP", "Swift"]);
     });
 
@@ -1644,11 +1651,12 @@ describe.skipIf(!DATABASE_URL)("changing one's own card from the chat", () => {
       await mergeProjects(sql, chat, "atlas", ["atlas-web"], { source: "user", actorUserId: bob.id });
       const today = dayLabelIn(new Date(), config.DISPLAY_TIMEZONE, "Russian");
       const byCleanUp = `🔀 Atlas Mobile уже слит в Atlas ${today} еженедельной чисткой, и его голоса, сигналы и авторы теперь у Atlas.`;
-      const merge = "🔀 Слить проекты можно в Mini App (/app): на странице дубля Edit → «A duplicate of» → Merge, и его голоса, сигналы и авторы перейдут; это может автор обоих проектов или владелец бота, а явные дубли еженедельная чистка сливает сама.";
+      const merge = "🔀 Если один из проектов не твой, слить их может автор обоих или владелец бота в Mini App (/app): на странице дубля Edit → «A duplicate of» → Merge, и его голоса, сигналы и авторы перейдут, а явные дубли еженедельная чистка сливает сама.";
       // Read as a merge, as a change of nothing, as unclear or as about someone else's projects: the same line, never the
       // steps in the Mini App, nor «🔒 Чужие карточки не меняю».
       for (const reading of [
         { kind: "edit", also_asks: false, ops: [op("project_in_app", "merge", "p1")] },
+        { kind: "edit", also_asks: false, ops: [op("merge_project", "Atlas", "p1")] },
         { kind: "edit", also_asks: false, ops: [] },
         { kind: "unclear", also_asks: false, ops: [] },
         { kind: "about_others", also_asks: false, ops: [] },
@@ -1656,9 +1664,20 @@ describe.skipIf(!DATABASE_URL)("changing one's own card from the chat", () => {
         const asked = await run(chat, bob, "@waggle_test_bot слей Atlas Mobile в Atlas", reading);
         expect(asked.sent.map((sent) => sent.text), reading.kind).toEqual([byCleanUp]);
       }
+      await talk(chat, kit);
       // A member's merge in the Mini App names them, whoever asks.
       const web = await run(chat, kit, "@waggle_test_bot объедини Atlas Web и Atlas", { kind: "about_others", also_asks: false, ops: [] });
-      expect(web.sent.map((sent) => sent.text)).toEqual([`🔀 Atlas Web уже слит в Atlas ${today} в Mini App (Bob), и его голоса, сигналы и авторы теперь у Atlas.`]);
+      expect(web.sent.map((sent) => sent.text)).toEqual([`🔀 Atlas Web уже слит в Atlas ${today} (Bob), и его голоса, сигналы и авторы теперь у Atlas.`]);
+      // A pair of his own beside it still gets its preview, the history line with it.
+      const ownBeside = await run(chat, kit, "@waggle_test_bot слей Atlas Mobile в Atlas и Nova Beta в Nova", {
+        kind: "edit",
+        also_asks: false,
+        ops: [op("merge_project", "Atlas", "Atlas Mobile"), op("merge_project", "p1", "p2")],
+      });
+      expect(ownBeside.sent.map((sent) => sent.text)).toEqual([
+        `Подтверди, и я сделаю:\n🔀 солью «Nova Beta» в «Nova»: его авторы, 👍 и сигналы перейдут к «Nova», а сам он уйдёт из каталога. Слияние не отменить.\n\n${byCleanUp}`,
+      ]);
+      await talk(chat, kit);
       // What else the request names to merge is still told where merging is done, and a change beside it is made.
       const both = await run(chat, kit, "@waggle_test_bot слей Atlas Mobile в Atlas и Nova Beta в Nova", { kind: "edit", also_asks: false, ops: [op("project_in_app", "merge", "p1")] });
       expect(both.sent.map((sent) => sent.text)).toEqual([`${byCleanUp}\n${merge}`]);
@@ -1689,8 +1708,203 @@ describe.skipIf(!DATABASE_URL)("changing one's own card from the chat", () => {
       const kits = await say(chat, kit, "у меня Relic и Relic Lite по сути одно и то же");
       const asked = await run(chat, bob, "@waggle_test_bot смержь их", { kind: "about_others", also_asks: false, ops: [] }, undefined, { reply_to_message: { ...kits, from: kit.tg } } as Partial<Message>);
       expect(asked.sent.map((sent) => sent.text)).toEqual([
-        "🔀 Слить проекты можно в Mini App (/app): на странице дубля Edit → «A duplicate of» → Merge, и его голоса, сигналы и авторы перейдут; это может автор обоих проектов или владелец бота, а явные дубли еженедельная чистка сливает сама.",
+        "🔀 Если один из проектов не твой, слить их может автор обоих или владелец бота в Mini App (/app): на странице дубля Edit → «A duplicate of» → Merge, и его голоса, сигналы и авторы перейдут, а явные дубли еженедельная чистка сливает сама.",
       ]);
+    });
+
+    /** The buttons under a merge, a rename or a removal as Telegram would press them, through the real handler. */
+    function projectButtons() {
+      let pattern: RegExp | undefined;
+      let handler: ((ctx: unknown) => Promise<unknown>) | undefined;
+      const bot = { callbackQuery: (re: RegExp, fn: (ctx: unknown) => Promise<unknown>) => ((pattern = re), (handler = fn)) } as unknown as Bot<BotContext>;
+      registerProjectAsks(bot, { sql, languageOf: (chatId) => chatLanguage(sql, chatId), log: () => {} });
+      return async (from: { id: number }, data: string, chatId: number, messageId: number) => {
+        const toasts: (string | undefined)[] = [];
+        const edits: { text: string; markup?: Markup }[] = [];
+        await handler!({
+          match: pattern!.exec(data),
+          from,
+          callbackQuery: { data, message: { chat: { id: chatId }, message_id: messageId } },
+          answerCallbackQuery: async (options?: { text?: string }) => void toasts.push(options?.text),
+          editMessageText: async (text: string, options?: { reply_markup?: Markup }) => void edits.push({ text, markup: options?.reply_markup }),
+        });
+        return { toasts, edits };
+      };
+    }
+    const askOf = async (chatId: number, msgId: number) =>
+      (await sql<{ id: number; status: string; receipt_msg_id: number }[]>`SELECT id, status, receipt_msg_id FROM project_asks WHERE chat_id = ${chatId} AND msg_id = ${msgId}`)[0]!;
+    const shownNames = async (chatId: number) =>
+      (await sql<{ name: string }[]>`SELECT name FROM projects WHERE chat_id = ${chatId} AND NOT hidden ORDER BY name`).map((row) => row.name);
+
+    it("merges a duplicate of his into another project of his, renames one and removes one, each on his own tap, with an Undo but for the merge", async () => {
+      const chat = await russianChat();
+      const bob = await member(chat, "Bob");
+      const kit = await member(chat, "Kit");
+      await talk(chat, bob);
+      const atlas = await found(chat, "Atlas", [bob.id]);
+      const mobile = await found(chat, "Atlas Mobile", [bob.id]);
+      await found(chat, "Nova", [bob.id]);
+      expect(await setVote(sql, mobile.id, kit.id, true)).toBe("ok");
+      const press = projectButtons();
+
+      // A preview first, and nothing moves until his own tap: Kit's does nothing.
+      const merge = await run(chat, bob, "@waggle_test_bot слей Atlas Mobile в Atlas", { kind: "edit", also_asks: false, ops: [op("merge_project", "p1", "p2")] });
+      expect(merge.sent.map((sent) => sent.text)).toEqual([
+        "Подтверди, и я сделаю:\n🔀 солью «Atlas Mobile» в «Atlas»: его авторы, 👍 и сигналы перейдут к «Atlas», а сам он уйдёт из каталога. Слияние не отменить.",
+      ]);
+      expect(merge.answered).toEqual([]);
+      const mergeAsk = await askOf(chat, merge.message.message_id);
+      expect(merge.sent[0]!.markup!.inline_keyboard[0]!.map((button) => button.callback_data)).toEqual([`pa:ok:${mergeAsk.id}`, `pa:no:${mergeAsk.id}`]);
+      expect((await press(kit.tg, `pa:ok:${mergeAsk.id}`, chat, mergeAsk.receipt_msg_id)).toasts).toEqual(["Это может нажать только тот, кто просил."]);
+      expect(await shownNames(chat)).toEqual(["Atlas", "Atlas Mobile", "Nova"]);
+      const merged = await press(bob.tg, `pa:ok:${mergeAsk.id}`, chat, mergeAsk.receipt_msg_id);
+      expect(merged.edits).toEqual([{ text: "🔀 Слил «Atlas Mobile» в «Atlas»: его авторы, 👍 и сигналы теперь у «Atlas».", markup: undefined }]);
+      expect(await shownNames(chat)).toEqual(["Atlas", "Nova"]);
+      expect(await sql`SELECT user_id FROM votes WHERE project_id = ${atlas.id}`).toEqual([{ user_id: kit.id }]);
+      // The history has his merge, as the Mini App's would; a second tap does nothing twice.
+      expect(await sql`SELECT source, actor_user_id FROM change_log WHERE entity = 'project' AND entity_id = ${atlas.id} AND op = 'merge'`).toEqual([{ source: "user", actor_user_id: bob.id }]);
+      expect((await press(bob.tg, `pa:ok:${mergeAsk.id}`, chat, mergeAsk.receipt_msg_id)).toasts).toEqual(["Уже сделано."]);
+
+      // A new name and a removal in one message: one preview, one tap, and an Undo that puts both back.
+      const both = await run(chat, bob, "@waggle_test_bot переименуй Atlas в Atlas Pro и удали проект Nova", {
+        kind: "edit",
+        also_asks: false,
+        ops: [op("rename_project", "Atlas Pro", "p1"), op("remove_project", null, "p2")],
+      });
+      expect(both.sent.map((sent) => sent.text)).toEqual(["Подтверди, и я сделаю:\n✏️ переименую «Atlas» в «Atlas Pro»\n🗑 уберу «Nova» из каталога (вернуть можно в течение суток)"]);
+      const bothAsk = await askOf(chat, both.message.message_id);
+      const done = await press(bob.tg, `pa:ok:${bothAsk.id}`, chat, bothAsk.receipt_msg_id);
+      expect(done.edits[0]!.text).toBe("✏️ «Atlas» теперь называется «Atlas Pro».\n🗑 Убрал «Nova» из каталога.");
+      expect(done.edits[0]!.markup!.inline_keyboard[0]![0]!.callback_data).toBe(`pa:undo:${bothAsk.id}`);
+      expect(await shownNames(chat)).toEqual(["Atlas Pro"]);
+      expect((await press(kit.tg, `pa:undo:${bothAsk.id}`, chat, bothAsk.receipt_msg_id)).toasts).toEqual(["Это может нажать только тот, кто просил."]);
+      const undone = await press(bob.tg, `pa:undo:${bothAsk.id}`, chat, bothAsk.receipt_msg_id);
+      expect(undone.edits[0]!.text).toBe("↩️ Вернул как было:\n✏️ «Atlas Pro» снова называется «Atlas».\n🗑 «Nova» снова в каталоге.");
+      expect(await shownNames(chat)).toEqual(["Atlas", "Nova"]);
+
+      // «Нет» leaves everything as it is.
+      const declined = await run(chat, bob, "@waggle_test_bot удали проект Nova", { kind: "edit", also_asks: false, ops: [op("remove_project", null, "p2")] });
+      const declinedAsk = await askOf(chat, declined.message.message_id);
+      expect((await press(bob.tg, `pa:no:${declinedAsk.id}`, chat, declinedAsk.receipt_msg_id)).edits[0]!.text).toBe("✖️ Ничего не трогаю.");
+      expect(await shownNames(chat)).toEqual(["Atlas", "Nova"]);
+    });
+
+    it("previews nothing for someone else's project or a name another project has, and checks again at the tap", async () => {
+      const chat = await russianChat();
+      const bob = await member(chat, "Bob");
+      const kit = await member(chat, "Kit");
+      await talk(chat, bob);
+      const atlas = await found(chat, "Atlas", [bob.id]);
+      const mobile = await found(chat, "Atlas Mobile", [bob.id]);
+      await found(chat, "Relic", [kit.id]);
+      const press = projectButtons();
+      const merge = "🔀 Если один из проектов не твой, слить их может автор обоих или владелец бота в Mini App (/app): на странице дубля Edit → «A duplicate of» → Merge, и его голоса, сигналы и авторы перейдут, а явные дубли еженедельная чистка сливает сама.";
+
+      const intoTheirs = await run(chat, bob, "@waggle_test_bot слей Atlas Mobile в Relic", { kind: "edit", also_asks: false, ops: [op("merge_project", "Relic", "p2")] });
+      expect(intoTheirs.sent.map((sent) => sent.text)).toEqual([merge]);
+      const renameTheirs = await run(chat, bob, "@waggle_test_bot переименуй Relic в Relic Pro", { kind: "edit", also_asks: false, ops: [op("rename_project", "Relic Pro", "p1")] });
+      expect(renameTheirs.sent.map((sent) => sent.text)).toEqual(["🔒 Проект меняют только его авторы: кто они, видно в Mini App (/app)."]);
+      const taken = await run(chat, bob, "@waggle_test_bot переименуй Atlas в Relic", { kind: "edit", also_asks: false, ops: [op("rename_project", "Relic", "p1")] });
+      expect(taken.sent.map((sent) => sent.text)).toEqual(["Ничего не поменял: Atlas, новое имя «Relic»: так уже называется другой проект"]);
+      // A pair the reading made up, which their words do not name, is no merge: the answer asks which goes into which.
+      const madeUp = await run(chat, bob, "@waggle_test_bot слей дубль", { kind: "edit", also_asks: false, ops: [op("merge_project", "p1", "p2")] });
+      expect(madeUp.sent).toEqual([]);
+      expect(madeUp.cardChanges[0]).toContain("which of their projects goes into which (Atlas, Atlas Mobile)");
+      // A rename read without its new name: the answer asks for the name, as the real reading model leaves it out.
+      const nameless = await run(chat, bob, "@waggle_test_bot переименуй Atlas", { kind: "edit", also_asks: false, ops: [op("rename_project", null, "p1")] });
+      expect(nameless.sent).toEqual([]);
+      expect(nameless.cardChanges[0]).toContain("what new name the project is to have");
+      expect(await sql`SELECT count(*)::int AS count FROM project_asks WHERE chat_id = ${chat}`).toEqual([{ count: 0 }]);
+
+      // With a question beside it, the preview goes out and the answer knows it waits for his tap.
+      const besides = await run(chat, bob, "@waggle_test_bot слей Atlas Mobile в Atlas, и кто сейчас лидирует?", { kind: "edit", also_asks: true, ops: [op("merge_project", "p1", "p2")] });
+      expect(besides.sent[0]!.text).toMatch(/^Подтверди, и я сделаю:\n🔀 солью «Atlas Mobile» в «Atlas»/);
+      expect(besides.cardChanges[0]).toContain("nothing was changed on any card or project yet: the bot asked them to confirm with a tap");
+      // He is no author of Atlas by the time he taps: nothing is merged.
+      const ask = await askOf(chat, besides.message.message_id);
+      await sql`DELETE FROM project_members WHERE project_id = ${atlas.id} AND user_id = ${bob.id}`;
+      const late = await press(bob.tg, `pa:ok:${ask.id}`, chat, ask.receipt_msg_id);
+      expect(late.edits).toEqual([{ text: "«Atlas»: ты больше не среди его авторов, так что его не трогаю.", markup: undefined }]);
+      expect(await shownNames(chat)).toEqual(["Atlas", "Atlas Mobile", "Relic"]);
+
+      // A preview over a day old is not carried out.
+      const old = await run(chat, bob, "@waggle_test_bot удали проект Atlas Mobile", { kind: "edit", also_asks: false, ops: [op("remove_project", null, "p1")] });
+      const oldAsk = await askOf(chat, old.message.message_id);
+      await sql`UPDATE project_asks SET created_at = now() - interval '25 hours' WHERE id = ${oldAsk.id}`;
+      expect((await press(bob.tg, `pa:ok:${oldAsk.id}`, chat, oldAsk.receipt_msg_id)).toasts).toEqual(["Это предложение старше суток: попроси ещё раз."]);
+      expect(await shownNames(chat)).toEqual(["Atlas", "Atlas Mobile", "Relic"]);
+      // Nor one of a project he is no author of by his tap.
+      const removal = await run(chat, bob, "@waggle_test_bot удали проект Atlas Mobile", { kind: "edit", also_asks: false, ops: [op("remove_project", null, "p1")] });
+      const removalAsk = await askOf(chat, removal.message.message_id);
+      await sql`DELETE FROM project_members WHERE project_id = ${mobile.id} AND user_id = ${bob.id}`;
+      expect((await press(bob.tg, `pa:ok:${removalAsk.id}`, chat, removalAsk.receipt_msg_id)).edits).toEqual([
+        { text: "«Atlas Mobile»: ты больше не среди его авторов, так что его не трогаю.", markup: undefined },
+      ]);
+      expect(await shownNames(chat)).toEqual(["Atlas", "Atlas Mobile", "Relic"]);
+    });
+
+    it("moves a waiting preview with its chat into a supergroup, and drops it when its author opts out", async () => {
+      const chat = await russianChat();
+      const bob = await member(chat, "Bob");
+      await talk(chat, bob);
+      await found(chat, "Atlas", [bob.id]);
+      const asked = await run(chat, bob, "@waggle_test_bot удали проект Atlas", { kind: "edit", also_asks: false, ops: [op("remove_project", null, "p1")] });
+      const ask = await askOf(chat, asked.message.message_id);
+      const upgraded = chat - 1_000_000_000_000;
+      await migrateChat(sql, chat, upgraded);
+      expect(await sql`SELECT chat_id, status FROM project_asks WHERE id = ${ask.id}`).toEqual([{ chat_id: upgraded, status: "proposed" }]);
+      await setOptOut(sql, bob.id, true, upgraded);
+      expect(await sql`SELECT status FROM project_asks WHERE id = ${ask.id}`).toEqual([{ status: "cancelled" }]);
+    });
+
+    it("reads «удали дубль», authors and a name inside a longer one as no removal and no merge, and times its Undo from the tap", async () => {
+      const chat = await russianChat();
+      const bob = await member(chat, "Bob");
+      const kit = await member(chat, "Kit");
+      await talk(chat, bob);
+      await found(chat, "Atlas", [bob.id]);
+      await found(chat, "Atlas Mobile", [bob.id]);
+      const nova = await found(chat, "Nova", [bob.id, kit.id]);
+      const press = projectButtons();
+      const whichInto = "which of their projects goes into which (Atlas, Atlas Mobile, Nova)";
+      // A duplicate they want gone, read as its removal, is a merge to ask about.
+      const duplicate = await run(chat, bob, "@waggle_test_bot удали дубль Atlas Mobile", { kind: "edit", also_asks: false, ops: [op("remove_project", null, "p2")] });
+      expect(duplicate.sent).toEqual([]);
+      expect(duplicate.cardChanges[0]).toContain(whichInto);
+      // Taking himself off its authors, read as a removal, removes nothing.
+      const authors = await run(chat, bob, "@waggle_test_bot убери меня из авторов Nova", { kind: "edit", also_asks: false, ops: [op("remove_project", null, "p3")] });
+      expect(authors.sent.map((sent) => sent.text)).toEqual(["🔒 Авторов проекта по просьбе не меняет никто, ни я, ни Mini App."]);
+      // «слей Atlas Mobile» names no Atlas, whatever the reading made of it.
+      const nested = await run(chat, bob, "@waggle_test_bot слей Atlas Mobile", { kind: "edit", also_asks: false, ops: [op("merge_project", "Atlas", "p2")] });
+      expect(nested.sent).toEqual([]);
+      expect(nested.cardChanges[0]).toContain(whichInto);
+      expect(await sql`SELECT count(*)::int AS count FROM project_asks WHERE chat_id = ${chat}`).toEqual([{ count: 0 }]);
+
+      // A preview tapped a day late still gives its Undo a full day from the tap.
+      const removal = await run(chat, bob, "@waggle_test_bot удали проект Nova", { kind: "edit", also_asks: false, ops: [op("remove_project", null, "p3")] });
+      const ask = await askOf(chat, removal.message.message_id);
+      await sql`UPDATE project_asks SET created_at = now() - interval '23 hours' WHERE id = ${ask.id}`;
+      await press(bob.tg, `pa:ok:${ask.id}`, chat, ask.receipt_msg_id);
+      await sql`UPDATE project_asks SET created_at = now() - interval '25 hours' WHERE id = ${ask.id}`;
+      // Kit, his co-author, brought it back and took it out again since: Bob's Undo is not Kit's to take back.
+      await sql`INSERT INTO change_log (entity, entity_id, op, source, actor_user_id) VALUES ('project', ${nova.id}, 'restore', 'user', ${kit.id}), ('project', ${nova.id}, 'hide', 'user', ${kit.id})`;
+      const undone = await press(bob.tg, `pa:undo:${ask.id}`, chat, ask.receipt_msg_id);
+      expect(undone.toasts).toEqual([undefined]);
+      expect(undone.edits[0]!.text).toBe("↩️ Вернул как было:\n🗑 «Nova» в каталог не вернуть: его с тех пор слили, вернули или его имя занял другой проект.");
+      expect(await shownNames(chat)).toEqual(["Atlas", "Atlas Mobile"]);
+    });
+
+    it("tells the answer that a project's preview waits for a tap when its sender replies «✅» to it", async () => {
+      const chat = await russianChat();
+      const bob = await member(chat, "Bob");
+      await talk(chat, bob);
+      await found(chat, "Atlas", [bob.id]);
+      const asked = await run(chat, bob, "@waggle_test_bot удали проект Atlas", { kind: "edit", also_asks: false, ops: [op("remove_project", null, "p1")] });
+      const ask = await askOf(chat, asked.message.message_id);
+      const toPreview = { reply_to_message: { message_id: ask.receipt_msg_id, date: 0, chat: { id: chat, type: "supergroup", title: "Hive" }, from: me, text: "Подтверди, и я сделаю:" } } as unknown as Partial<Message>;
+      const yes = await run(chat, bob, "✅", { kind: "not_a_request", also_asks: false, ops: [] }, undefined, toPreview);
+      expect(yes.cardChanges[0]).toContain("waits for their tap on a button under it; words neither confirm nor drop it");
+      expect(await shownNames(chat)).toEqual(["Atlas"]);
     });
 
     it("tells the answer that a preview still waits for a tap when its sender replies «✅» to it, and so does anyone's reply to it", async () => {

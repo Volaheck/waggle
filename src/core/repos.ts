@@ -51,6 +51,8 @@ export interface RepoSnapshot {
   full_name: string | null;
   archived: boolean;
   language: string | null;
+  /** Its stars on GitHub, as of the reading. */
+  stars: number | null;
   /** The last push to any branch, as GitHub has it. */
   pushed_at: Date | null;
   /** The latest commit on the default branch that no bot made: the project's own latest work. */
@@ -169,6 +171,7 @@ const RepoInfo = z.object({
   private: z.boolean(),
   archived: z.boolean().default(false),
   language: z.string().max(60).nullable().default(null),
+  stargazers_count: z.number().int().nonnegative().nullable().default(null),
   pushed_at: z.string().nullable().default(null),
 });
 
@@ -203,6 +206,7 @@ export type RepoRead =
       full_name: string;
       archived: boolean;
       language: string | null;
+      stars: number | null;
       pushed_at: Date | null;
       latest: { commits: RepoCommit[]; committed_at: Date | null } | null;
       release: RepoRelease | null;
@@ -287,6 +291,7 @@ export async function readRepo(github: Github, repo: GithubRepo, previous?: { fu
     full_name: info.data.full_name,
     archived: info.data.archived,
     language: info.data.language,
+    stars: info.data.stargazers_count,
     pushed_at: pushedAt,
     latest: unchanged ? null : await latestCommits(github, base, pushedAt),
     release: await latestRelease(github, base),
@@ -326,19 +331,19 @@ async function keepRepoRead(sql: Queryable, projectId: number, link: string, rea
     const kept = await sql`
       INSERT INTO project_repos (project_id, link, full_name, checked_at)
       SELECT ${projectId}::int, ${link}::text, NULL, now() WHERE EXISTS (${readable(sql, projectId, link)})
-      ON CONFLICT (project_id) DO UPDATE SET link = excluded.link, full_name = NULL, archived = false, language = NULL, pushed_at = NULL,
+      ON CONFLICT (project_id) DO UPDATE SET link = excluded.link, full_name = NULL, archived = false, language = NULL, stars = NULL, pushed_at = NULL,
         committed_at = NULL, commits = '[]'::jsonb, release = NULL, checked_at = now()
       RETURNING project_id`;
     return kept.length > 0;
   }
   const { latest } = read;
   const [kept] = await sql<{ committed_at: Date | null }[]>`
-    INSERT INTO project_repos (project_id, link, full_name, archived, language, pushed_at, committed_at, commits, release, checked_at)
-    SELECT ${projectId}::int, ${link}::text, ${read.full_name}::text, ${read.archived}::boolean, ${read.language}::text, ${read.pushed_at}::timestamptz,
+    INSERT INTO project_repos (project_id, link, full_name, archived, language, stars, pushed_at, committed_at, commits, release, checked_at)
+    SELECT ${projectId}::int, ${link}::text, ${read.full_name}::text, ${read.archived}::boolean, ${read.language}::text, ${read.stars}::int, ${read.pushed_at}::timestamptz,
            ${latest?.committed_at ?? null}::timestamptz, ${sql.json(latest?.commits ?? [])}::jsonb, ${read.release ? sql.json(read.release) : null}::jsonb, now()
     WHERE EXISTS (${readable(sql, projectId, link)})
     ON CONFLICT (project_id) DO UPDATE SET link = excluded.link, full_name = excluded.full_name, archived = excluded.archived,
-      language = excluded.language, pushed_at = excluded.pushed_at, release = excluded.release, checked_at = now(),
+      language = excluded.language, stars = excluded.stars, pushed_at = excluded.pushed_at, release = excluded.release, checked_at = now(),
       commits = ${latest ? sql`excluded.commits` : sql`project_repos.commits`},
       committed_at = ${
         latest

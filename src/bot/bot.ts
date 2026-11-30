@@ -42,7 +42,8 @@ import { BUSINESS_UPDATES, businessRemindersOn, registerBusiness } from "./busin
 import { registerPortrait } from "./portrait.js";
 import { portraitsOn } from "../worker/portrait.js";
 import { createAssistant, isAddressedToBot, repliesSpendUsd, type Assistant, type AssistantDeps } from "./assistant.js";
-import { registerReminders } from "./reminders.js";
+import { registerProjectAsks } from "./project-asks.js";
+import { chatLanguage, registerReminders } from "./reminders.js";
 import { createSelfEdits, registerSelfEdits, type SelfEdits } from "./self-edits.js";
 import { createInterjector, type Interjector } from "./interjector.js";
 import { createPerformer, topicGone, type Performed, type Replay } from "./later.js";
@@ -486,6 +487,7 @@ export function createBot(deps: BotDeps): {
   // A person's private portrait: their own private chat with the bot only.
   registerPortrait(bot, { sql, config, on: portraitsOn(deps.anthropic, config) });
   registerSelfEdits(bot, { sql, botNames: () => [bot.botInfo.first_name, bot.botInfo.username], mayAskForChat });
+  registerProjectAsks(bot, { sql, languageOf: (chatId) => chatLanguage(sql, chatId) });
   registerReminders(bot, { sql, config });
 
   bot.callbackQuery(/^seedok:(\d+)$/, async (ctx) => {

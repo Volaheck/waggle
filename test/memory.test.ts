@@ -615,11 +615,13 @@ describe.skipIf(!DATABASE_URL)("memory of the conversation", () => {
     } as unknown as Config;
     const prompts: string[] = [];
     let answer = "Bob writes Rust 🐝";
+    /** Answers for the next calls, in order, before `answer` again. */
+    const queued: string[] = [];
     const claude = {
       messages: {
         create: async (params: { messages: { content: { text: string }[] }[] }) => {
           prompts.push(params.messages[0]!.content.map((block) => block.text).join(""));
-          return { stop_reason: "end_turn", content: [{ type: "text", text: answer }], usage: { input_tokens: 1000, output_tokens: 50 } };
+          return { stop_reason: "end_turn", content: [{ type: "text", text: queued.shift() ?? answer }], usage: { input_tokens: 1000, output_tokens: 50 } };
         },
       },
     } as unknown as Anthropic;
@@ -716,6 +718,41 @@ describe.skipIf(!DATABASE_URL)("memory of the conversation", () => {
       expect(block(prompts[0]!, "recent_messages")).toContain("Waggle ↩");
       expect(prompts[0]).not.toContain("<your_recent_answers>");
       expect(prompts[0]).toContain("this answer is written by claude-haiku-5-5");
+    });
+
+    it("gives an answer with code that came out too long one more try at fitting, and says so plainly if that one does not fit either", async () => {
+      const code = "\n```python\nprint(1)\n```";
+      const long = `${"The explanation goes on. ".repeat(100)}${code}`;
+      const sentTexts = () => calls.filter((call) => call.method === "sendMessage" && call.payload.chat_id === chat).map((call) => String(call.payload.text));
+      prompts.length = 0;
+      queued.push(long, `Short now.${code}`);
+      await bot.handleUpdate(ask(alice, "write me a script") as never);
+      await assistant!.idle();
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toMatch(/<too_long>Your answer to this came out too long to post: its words came to \d+ characters, of 2000 at most\./);
+      expect(sentTexts().at(-1)).toBe("Short now.\nprint(1)");
+
+      calls.length = 0;
+      prompts.length = 0;
+      queued.push(long, long);
+      await bot.handleUpdate(ask(alice, "write me another script") as never);
+      await assistant!.idle();
+      expect(prompts).toHaveLength(2);
+      expect(sentTexts()).toEqual(["🐝 The answer came out longer than one message holds, so I held it back: ask for a shorter one, or for a part of it."]);
+
+      // A long text with no real code in it is what pressure squeezes out: no second try, and no word on why, whether
+      // it comes as words, in a fence with no language or printed by a program.
+      const story = "Once upon a time. ".repeat(150);
+      const fence = "`".repeat(3);
+      for (const squeezed of [story, `${fence}\n${story}\n${fence}`, `${fence}python\nprint('${story}')\n${fence}`]) {
+        calls.length = 0;
+        prompts.length = 0;
+        queued.push(squeezed);
+        await bot.handleUpdate(ask(alice, "tell me a long story") as never);
+        await assistant!.idle();
+        expect(prompts).toHaveLength(1);
+        expect(sentTexts()).toEqual(["🐝 I'll pass on this one."]);
+      }
     });
 
     it("leaves its own messages out of /catchup and out of the counts in /botstatus", async () => {

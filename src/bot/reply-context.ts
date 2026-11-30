@@ -669,6 +669,7 @@ function repoPart(project: ProjectListItem, statusSince: Date | undefined, repo:
     : "no releases";
   const status = STATUS_LABELS[project.status] ?? project.status;
   return `${read}: ${[
+    repo.stars === null ? "" : `${repo.stars} star(s)`,
     repo.committed_at ? `last commit ${dateLabel(repo.committed_at, clock)}` : repo.pushed_at ? "" : "nothing pushed yet",
     release,
     repo.archived ? "archived on GitHub" : "",

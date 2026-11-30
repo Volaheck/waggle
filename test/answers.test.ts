@@ -1,6 +1,6 @@
 import type { Message, UserFromGetMe } from "grammy/types";
 import { describe, expect, it } from "vitest";
-import { replySystemPrompt, squeezedOut } from "../src/bot/assistant.js";
+import { heldBackFor, replySystemPrompt } from "../src/bot/assistant.js";
 import { emojiOnly, isBanter, reactionTo } from "../src/bot/banter.js";
 import { INTERJECTION_SYSTEM_PROMPT } from "../src/bot/interjector.js";
 import { calledInOn, catalogHistoryBlock, questionBlock, SHORT_LINE_BLOCK, type Clock } from "../src/bot/reply-context.js";
@@ -55,6 +55,8 @@ describe("code in an answer", () => {
     expect(parts.files.map((file) => file.name)).toEqual(["snippet.swift", "snippet-2.swift", "snippet.ts", "query.sql", "Dockerfile"]);
     expect(overLimits(parts)).toBe(parts.files.length > MAX_CODE_FILES);
     expect(parts.text).toBe(["📎 snippet.swift", "📎 snippet-2.swift", "📎 snippet.ts", "📎 query.sql", "📎 Dockerfile"].join("\n"));
+    // Q# and its like too: a long block of them once stayed in the message and swelled it past what one holds.
+    expect(answerParts([fence("qsharp", 30), fence("Q#", 30), fence("glsl", 30)].join("\n")).files.map((file) => file.name)).toEqual(["snippet.qs", "snippet-2.qs", "shader.glsl"]);
   });
 
   it("never sends words as a file: a block with no language or in text stays in the message and counts as the answer's words", () => {
@@ -95,11 +97,8 @@ describe("code in an answer", () => {
   });
 
   it("holds the words in code to the answer's rules: a story printed by a program is a story, and a word over and over in a string is one", () => {
-    /** Whether the answer is what pressure squeezed out of the model, as assistant.ts tells it. */
-    const squeezed = (answer: string) => {
-      const parts = answerParts(answer);
-      return squeezedOut(parts.words) || parts.prose.some(squeezedOut);
-    };
+    /** Whether the answer is held back as it came, as assistant.ts tells it. */
+    const squeezed = (answer: string) => heldBackFor(answerParts(answer)) !== null;
     const story = Array.from({ length: 60 }, (_, index) => `Пчела летела над лугом и думала о мёде, день ${index}.`).join(" ");
     expect(squeezed(`Вот программа:\n\`\`\`python\nprint("""${story}""")\n\`\`\``)).toBe(true);
     expect(squeezed(`\`\`\`html\n<html><body><div><p>${story}</p></div></body></html>\n\`\`\``)).toBe(true);
@@ -277,7 +276,8 @@ describe("the rules an answer keeps", () => {
         "<catalog_history>, when there is one",
         "a duplicate it shows merged was merged",
         "or that nothing happened or nobody did it, when <catalog_history>, <card_change> or the messages show it did",
-        "Duplicates are merged by the weekly clean-up, on its own, and in the Mini App",
+        "Duplicates are merged by the weekly clean-up, on its own, by an author of both in the chat, and in the Mini App",
+        "does it only on their tap: until its receipt among the messages or <catalog_history> shows it done, it waits for that tap",
         "never advise deleting a duplicate",
         "gets one message saying where it is done, or that it is not, and never an invitation to ask you again",
         "never claim you lied or made something up",

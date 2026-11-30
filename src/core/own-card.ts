@@ -4,7 +4,7 @@ import type { Queryable, Sql } from "./db.js";
 import { FACT_KINDS, type FactKind } from "./facts.js";
 import { MAX_MEMO_CHARS, MAX_MEMOS } from "./memos.js";
 import { maskPersonalData } from "./privacy.js";
-import { editProject, MAX_PROJECT_TAGLINE_CHARS, MAX_STACK_ITEM_CHARS, PROJECT_STATUSES, type EditableValues, type ProjectEdit, type ProjectFields, type ProjectStatus } from "./projects.js";
+import { editProject, MAX_PROJECT_NAME_CHARS, MAX_PROJECT_TAGLINE_CHARS, MAX_STACK_ITEM_CHARS, PROJECT_STATUSES, type EditableValues, type ProjectEdit, type ProjectFields, type ProjectStatus } from "./projects.js";
 import { canonicalStackValue, splitStackValue } from "./stack.js";
 import { hasForbiddenTopic, nameKey, normalizeValue, safeHttpUrl, transliterateName } from "./text.js";
 import { SERVICE_TG_IDS, type User } from "./users.js";
@@ -309,13 +309,19 @@ export function valueNamesSomeone(value: string, others: Named[]): boolean {
 export type ValueProblem = "too_long" | "personal_data" | "forbidden" | "names_someone" | "not_their_words" | "bad_link";
 
 /** Where a value goes: a field of the card, its tagline, a name they go by, or a project's tagline or one of its technologies. */
-export type CheckedField = OwnField | "tagline" | "alias" | "project_tagline" | "project_stack";
+export type CheckedField = OwnField | "tagline" | "alias" | "project_tagline" | "project_stack" | "project_name";
 
 const MAX_VALUE_CHARS = 120;
 const MAX_VALUE_WORDS = 12;
-const MAX_CHARS: Partial<Record<CheckedField, number>> = { tagline: 90, alias: 40, project_tagline: MAX_PROJECT_TAGLINE_CHARS, project_stack: MAX_STACK_ITEM_CHARS };
-/** A project's tagline is a sentence about what it does, longer than a value on a card. */
-const MAX_WORDS: Partial<Record<CheckedField, number>> = { project_tagline: 30 };
+const MAX_CHARS: Partial<Record<CheckedField, number>> = {
+  tagline: 90,
+  alias: 40,
+  project_tagline: MAX_PROJECT_TAGLINE_CHARS,
+  project_stack: MAX_STACK_ITEM_CHARS,
+  project_name: MAX_PROJECT_NAME_CHARS,
+};
+/** A project's tagline is a sentence about what it does, longer than a value on a card; its name, a few words. */
+const MAX_WORDS: Partial<Record<CheckedField, number>> = { project_tagline: 30, project_name: 6 };
 
 /** What is wrong with a value a member asked for, if anything: the same limits as a manual edit and then some. */
 export function valueProblem(value: string, senderText: string, others: Named[], field: CheckedField): ValueProblem | null {

@@ -58,7 +58,15 @@ async function until(condition: () => boolean, ms = 3000): Promise<void> {
   }
 }
 
-const repoBody = (fullName = "kit/atlas", extra: Record<string, unknown> = {}) => ({ full_name: fullName, private: false, archived: false, language: "Swift", pushed_at: PUSHED, ...extra });
+const repoBody = (fullName = "kit/atlas", extra: Record<string, unknown> = {}) => ({
+  full_name: fullName,
+  private: false,
+  archived: false,
+  language: "Swift",
+  stargazers_count: 296,
+  pushed_at: PUSHED,
+  ...extra,
+});
 const COMMITS = [
   { sha: "d".repeat(40), parents: [{}], author: { login: "dependabot[bot]", type: "Bot" }, commit: { message: "Bump lodash from 4.17.20 to 4.17.21", committer: { date: "2026-11-20T09:59:30Z" } } },
   { sha: "a".repeat(40), parents: [{}], author: { login: "kit", type: "User" }, commit: { message: "Fix the login crash\n\nIt crashed on an empty password.", committer: { date: LATEST_OWN } } },
@@ -102,7 +110,7 @@ describe("reading GitHub", () => {
   it("reads the latest commits that no bot made, without merges, the latest release, and never more", async () => {
     const { fetchImpl, asked } = fakeGithub(atlasRoutes());
     const read = await readRepo(createGithub(fetchImpl), { owner: "kit", name: "atlas" });
-    expect(read).toMatchObject({ kind: "public", full_name: "kit/atlas", archived: false, language: "Swift", pushed_at: new Date(PUSHED) });
+    expect(read).toMatchObject({ kind: "public", full_name: "kit/atlas", archived: false, language: "Swift", stars: 296, pushed_at: new Date(PUSHED) });
     if (read.kind !== "public") throw new Error("not public");
     expect(read.latest!.commits.map((commit) => commit.title)).toEqual(["Fix the login crash", expect.stringMatching(/^Add very very .*…$/)]);
     expect(read.latest!.commits[1]!.at).toBe("2026-11-18T12:00:00.000Z");
@@ -186,7 +194,7 @@ describe("reading GitHub", () => {
     const readAt = new Date("2026-11-23T12:00:00Z");
     const ago = (days: number) => new Date(readAt.getTime() - days * DAY);
     const repo = (committedDaysAgo: number): RepoSnapshot => ({
-      project_id: 1, link: "https://github.com/kit/atlas", full_name: "kit/atlas", archived: false, language: null,
+      project_id: 1, link: "https://github.com/kit/atlas", full_name: "kit/atlas", archived: false, language: null, stars: null,
       pushed_at: ago(0), committed_at: ago(committedDaysAgo), commits: [], release: null, checked_at: readAt,
     });
     expect(repoHint("in_progress", ago(100), repo(40))).toEqual({ kind: "quiet", days: 40 });
@@ -482,7 +490,7 @@ describe.skipIf(!DATABASE_URL)("the catalog's repositories", () => {
     const context = await contextOf("@waggle_test_bot что нового у Atlas?");
     const catalog = /<projects[^>]*>\n([\s\S]*?)\n<\/projects>/.exec(context)![1]!;
     expect(catalog).toMatch(
-      /Atlas — in progress.*github, read .*: last commit .*, latest release v0\.2\.0-beta \(a pre-release\) on 19 Nov( 2026)?, no commit for 40 days while the status says in progress: it looks paused, but the status is its authors' word/,
+      /Atlas — in progress.*github, read .*: 296 star\(s\), last commit .*, latest release v0\.2\.0-beta \(a pre-release\) on 19 Nov( 2026)?, no commit for 40 days while the status says in progress: it looks paused, but the status is its authors' word/,
     );
     const details = /<project_details>\n([\s\S]*?)\n<\/project_details>/.exec(context)![1]!;
     expect(details).toContain("Latest commits in kit/atlas on GitHub, newest first, bots' left out");
@@ -491,7 +499,7 @@ describe.skipIf(!DATABASE_URL)("the catalog's repositories", () => {
     const listed = (await getProjectBySlug(sql, chat, "atlas"))!;
     const snapshot = (await repoSnapshots(sql, [atlas.id])).get(atlas.id)!;
     const card = projectCard(listed, chat, { repo: snapshot, hint: repoHint(listed.status, null, snapshot), timeZone: "UTC" });
-    expect(card).toContain("💻 GitHub: last commit");
+    expect(card).toContain("💻 GitHub: ★ 296 · last commit");
     expect(card).toMatch(/release v0\.2\.0-beta \(pre-release\), 19 Nov( 2026)?/);
     expect(card).toContain("💤 Looks paused: no commits for 40 days, though it says in progress");
     expect(card).toContain(`<a href="https://github.com/kit/atlas/commit/${"a".repeat(40)}">Fix the login crash</a>`);

@@ -27,6 +27,7 @@ function repoView(repo: RepoSnapshot) {
     full_name: fullName,
     url: `https://github.com/${fullName}`,
     archived: repo.archived,
+    stars: repo.stars,
     pushed_at: repo.pushed_at,
     committed_at: repo.committed_at,
     release: repo.release,

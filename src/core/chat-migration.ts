@@ -170,8 +170,10 @@ async function moveChatData(tx: Queryable, from: number, to: number): Promise<Ch
   await tx`DELETE FROM reminders r USING members m WHERE r.chat_id = ${to} AND m.chat_id = ${to} AND m.user_id = r.user_id AND m.opted_out`;
   await moveWishes(tx, from, to, (column) => shiftedId(tx, column));
   await tx`UPDATE ideas SET chat_id = ${to}, msg_id = ${shiftedId(tx, "msg_id")}, evidence_msg_ids = ${shiftedIds(tx, "evidence_msg_ids")} WHERE chat_id = ${from}`;
-  // What the chat was told of stays told under the new id.
+  // What the chat was told of stays told under the new id, and a preview of a project's merge, new name or removal
+  // keeps its buttons.
   await tx`UPDATE announcements SET chat_id = ${to}, msg_id = ${shiftedId(tx, "msg_id")} WHERE chat_id = ${from}`;
+  await tx`UPDATE project_asks SET chat_id = ${to}, msg_id = ${shiftedId(tx, "msg_id")}, receipt_msg_id = ${shiftedId(tx, "receipt_msg_id")} WHERE chat_id = ${from}`;
   await tx`UPDATE llm_usage SET chat_id = ${to} WHERE chat_id = ${from}`;
   await tx`UPDATE users SET current_chat_id = ${to} WHERE current_chat_id = ${from}`;
 

@@ -95,7 +95,7 @@ function repoLines(github: { repo: RepoSnapshot; hint: RepoHint | null; timeZone
   const day = (at: Date | string) => dayOfYear(at, timeZone);
   const release = repo.release ? `release ${escapeHtml(repo.release.tag)}${repo.release.prerelease ? " (pre-release)" : ""}, ${day(repo.release.at)}` : "";
   const latest = repo.committed_at ? `last commit ${day(repo.committed_at)}` : repo.pushed_at ? "" : "nothing pushed yet";
-  const facts = [latest, release, repo.archived ? "archived" : ""].filter(Boolean);
+  const facts = [repo.stars === null ? "" : `★ ${repo.stars}`, latest, release, repo.archived ? "archived" : ""].filter(Boolean);
   const lines = facts.length ? [`💻 GitHub: ${facts.join(" · ")}`] : [];
   if (hint?.kind === "quiet") lines.push(`💤 Looks paused: no commits for ${hint.days} days, though it says ${STATUS_LABELS[status]}`);
   if (hint?.kind === "active_again") lines.push(`⚡️ Committed to again, though it says ${STATUS_LABELS[status]}`);

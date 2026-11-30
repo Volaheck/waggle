@@ -44,12 +44,13 @@ import { EXECUTION_ID_BASE, executionMsgId, type NewReminder } from "../core/mem
 import { maskPersonalData } from "../core/privacy.js";
 import { catalogHistory, MAX_STACK_ITEMS, PROJECT_STATUSES, projectForms, projectNamesOf, STATUS_LABELS, type CatalogEvent, type ProjectStatus } from "../core/projects.js";
 import { splitStackValue } from "../core/stack.js";
-import { escapeHtml, nameKey, normalizeValue, safeHttpUrl, transliterateName, truncate } from "../core/text.js";
+import { escapeHtml, nameKey, normalizeValue, safeHttpUrl, slugify, transliterateName, truncate } from "../core/text.js";
 import { getUser, type User } from "../core/users.js";
 import { chatWishes, MAX_CHAT_WISHES, MAX_OWN_WISHES, MAX_WISH_CHARS, WISH_SCOPES, wishKey, type Wish, type WishScope } from "../core/wishes.js";
 import { localTimeOf, zoneLabel, zoneName } from "../core/zones.js";
 import { chatBudgetUsd } from "../worker/scheduler.js";
 import { realReply, type BotContext } from "./kit.js";
+import { askLine, proposeProjectAsks, type ProjectAsk } from "./project-asks.js";
 import {
   CANCEL_CUE,
   chatLanguage,
@@ -110,6 +111,8 @@ function projectUnclear(missing: Set<ProjectMissing>, projects: { name: string }
   const lacking = [
     missing.has("project") ? `which of their projects it is for (${projects.map((project) => project.name).join(", ")})` : "",
     missing.has("status") ? `which status (${PROJECT_STATUSES.map((status) => STATUS_LABELS[status]).join(", ")})` : "",
+    missing.has("merge") ? `which of their projects goes into which (${projects.map((project) => project.name).join(", ")})` : "",
+    missing.has("name") ? "what new name the project is to have" : "",
   ].filter(Boolean);
   return `${NOTHING_CHANGED}: they asked to change a project of theirs, but the bot could not tell ${lacking.join(" nor ")}; ask in one short line for just that: a reply to your message with it is enough, so never dictate a phrase for them to repeat`;
 }
@@ -147,7 +150,8 @@ const REDO_CUE =
 const OWNERS_ASKED_EVERY_MS = 24 * 3_600_000;
 /**
  * Words of a request to merge projects («слей Atlas Mobile в Atlas», «смержь их», «объедини Atlas и Nova», "merge Nova
- * into Atlas"), or about a duplicate («удали дубль Atlas»). Only the Mini App merges, and the bot says where.
+ * into Atlas"), or about a duplicate («удали дубль Atlas»): the chat merges two projects of the sender's own on their tap
+ * (src/bot/project-asks.ts), and any other merge is told where it is done.
  */
 const MERGE_CUE =
   /(?<!\p{L})(?:слей|слейте|слить|слива(?:й|йте|ть|ешь|ем)|соль[её](?:м|шь|те)|слияни\p{L}*|(?:с|за|по)?м[еёэ]рд?ж\p{L}*|объедин(?:и|ите|ить|им|ишь|яй|яйте|ять|яем)|соедин(?:и|ите|ить|им|ишь|яй|яйте|ять)|скле(?:й|йте|ить|им|ишь|ива(?:й|йте|ть))|дубл(?:ь|и|я|ей|ем|ём|ям|ями|ях)|дубликат\p{L}*)(?!\p{L})|\b(?:merg\w*|combin(?:e|es|ing)|de-?dup\w*|duplicates?)\b/iu;
@@ -254,8 +258,8 @@ const OWN_MESSAGES = 2;
 const MAX_OPS = 12;
 
 /**
- * Changes to the entry of a project of theirs; the last is what only the Mini App does (a merge, a new name, its removal)
- * or nobody does on request (its authors).
+ * Changes to the entry of a project of theirs; the last is what the chat does not carry out: its authors, which nobody
+ * changes on request, and a merge with someone else's project, which the Mini App does.
  */
 const PROJECT_ACTIONS = [
   "set_project_tagline",
@@ -285,7 +289,7 @@ const PARTS_OF: Record<ProjectAction, (keyof typeof PROJECT_PARTS)[]> = {
 };
 const partNamed = (action: ProjectAction, text: string) => PARTS_OF[action].some((part) => PROJECT_PARTS[part].test(text));
 
-/** What a project_in_app request asks of a project: what only the Mini App does, and its authors, which nobody changes. */
+/** What a project_in_app request asks of a project: a merge, a new name or a removal its reading could not carry, and its authors. */
 export const IN_APP_ASKS = ["merge", "rename", "remove", "authors"] as const;
 export type InAppAsk = (typeof IN_APP_ASKS)[number];
 /** The words that ask for each; a merge's are MERGE_CUE. */
@@ -315,7 +319,12 @@ export function inAppAsked(words: string, read: string | null): Set<InAppAsk> {
  */
 const PROJECT_EDIT_KIND = "project_edit";
 
-const ACTIONS = ["add", "remove", "replace", "set_tagline", "clear_tagline", "add_alias", "remove_alias", "add_note", "remove_note", "set_zone", "clear_zone", ...PROJECT_ACTIONS] as const;
+/** What a project's author asks the chat to do to it that only their tap carries out (src/bot/project-asks.ts). */
+const PROJECT_ASK_ACTIONS = ["rename_project", "remove_project", "merge_project"] as const;
+type ProjectAskAction = (typeof PROJECT_ASK_ACTIONS)[number];
+const isProjectAskAction = (action: string): action is ProjectAskAction => (PROJECT_ASK_ACTIONS as readonly string[]).includes(action);
+
+const ACTIONS = ["add", "remove", "replace", "set_tagline", "clear_tagline", "add_alias", "remove_alias", "add_note", "remove_note", "set_zone", "clear_zone", ...PROJECT_ACTIONS, ...PROJECT_ASK_ACTIONS] as const;
 const WISH_ACTIONS = ["add_wish", "remove_wish"] as const;
 
 export const SelfEditSchema = z.strictObject({
@@ -351,13 +360,13 @@ kind:
 - unclear: they ask for a change of their card, their notes or a project of theirs, but neither their words nor <they_reply_to> tell what, and it is nothing for you to recall or work out either (that is a note you answer first, below).
 - not_a_request: anything else: questions, those about what you can do or how something is done included, even with words like «удалить» or «поменять» in them («а ты можешь удалить один проект и поправить другой?», «как поменять статус проекта?», "can you merge projects?"; their own request put as a question is still one: «можешь записать мне стек Rust?» is edit); a request to tell, ask, ping, nudge, call or remind someone («пни Боба насчёт файлов», «передай Оле, что…», «позови Кита»: you talk to people yourself, and «напомни ему…» is a reminder, which the bot handles on its own); banter, news about themselves without asking to record or change it, banter that only sounds like a wish (a joke laughed at: «не шути так, я чуть со стула не упал 😂»; «да не говори!») or a jab at what you just wrote («не пиши мне больше такую чушь»), and a request to make the change at a later time they name («через 2 часа поставь мне статус…», «завтра запиши мне…»), which the bot puts off itself. With <asked_earlier> there, though, this is such a request come due: they asked for it earlier, to be done now, so read it as if they had just asked.
 
-ops, only for edit and wish (at most ${MAX_OPS}): add {field, value}; remove {ref}; replace {ref, field, value}; set_tagline {value}; clear_tagline; add_alias {value}; remove_alias {ref}; add_note {ref, value}; remove_note {ref: n…}; set_zone {value}; clear_zone; and on a project of theirs {ref: p…}: set_project_tagline {ref, value}; set_project_status {ref, value}; add_project_stack {ref, value}; remove_project_stack {ref, value}; set_project_repo {ref, value}; set_project_site {ref, value}; remove_project_repo {ref}; remove_project_site {ref}; project_in_app {ref, value}.
+ops, only for edit and wish (at most ${MAX_OPS}): add {field, value}; remove {ref}; replace {ref, field, value}; set_tagline {value}; clear_tagline; add_alias {value}; remove_alias {ref}; add_note {ref, value}; remove_note {ref: n…}; set_zone {value}; clear_zone; and on a project of theirs {ref: p…}: set_project_tagline {ref, value}; set_project_status {ref, value}; add_project_stack {ref, value}; remove_project_stack {ref, value}; set_project_repo {ref, value}; set_project_site {ref, value}; remove_project_repo {ref}; remove_project_site {ref}; rename_project {ref, value}; remove_project {ref}; merge_project {ref, value}; project_in_app {ref, value}.
 - set_zone is the time zone they live by, as they gave it: a city or a place («поставь мне пояс Торонто» → Торонто), a zone name (Asia/Jakarta) or an offset (UTC+7). A city they say they live in («запиши, что я живу в Торонто») is add {field: timezone}: their time zone follows from it by itself. clear_zone takes their time zone off.
 - <you_asked_them>, when it is there: the bot asked them which city they are in, for their time zone. A newest message that names a city, a place or a zone answers it: edit, set_zone {value: that place as they wrote it}, and asks is that place. Or the bot asked what exactly an earlier request of theirs was to change: a newest message that names it (an entry, a technology, a project, the text of a note) answers it: edit with the ops of that request, and asks is the words that name it.
 - add_note value: the note as they dictate it, without the request around it («добавь заметку: релиз в декабре» → «релиз в декабре»). When they ask you to save what they point at («закинь это в заметки», «запиши это всё», «сохрани этот список»), you word the notes yourself from <they_reply_to>: what they ask to keep, in its own words as far as you can and in its language, one note per item or idea, each at most ${MAX_MEMO_CHARS} characters; never a joke, a remark about them or the name of a person (a note keeps the idea, not who had it).
 - When what they ask to save is something you are to recall, list or work out first, and it is not in <they_reply_to> («ты помнишь, что я хотел? закинь это всё в заметки», «собери, что я просил, и запиши в заметки проекта», «запиши в заметки всё, что мы решили»): edit, one add_note with value null and the project's ref; you answer them first, and the notes are written from your answer.
 - add_note ref, the project the note is on: the one of their p… they name; else the one <they_reply_to> or their words are about; else, for a request about you yourself («тебе», «тебя допилить», «в тебя»), their project named like you; else, when they have only one project, that one. "${PICK_REF}" for a note on a project of theirs when nothing tells which; null for a note on their card: one they ask for as their own («мне в заметки», «в мои заметки»), or one about none of their projects.
-- A project of theirs (p…) has its own catalog entry, shown after it, which its authors change by asking you: set_project_tagline, the one line that says what it is («описание Nova: трекер привычек с ИИ» → «трекер привычек с ИИ»); set_project_status, whose value is one of idea, in_progress, launched, paused, abandoned («идея» → idea; «в работе», «пилю», «делаю» → in_progress; «запущен», «вышел», «релиз», «в проде» → launched; «на паузе», «заморозил» → paused; «заброшен», «бросил», «закрыл» → abandoned); add_project_stack and remove_project_stack, one technology each («добавь в стек Relic Swift», «убери из стека Atlas PHP»: the one on its stack); set_project_repo and set_project_site, the link as they wrote it («у Nova теперь сайт https://nova.example»); remove_project_repo and remove_project_site. Telling you a new value for a part of its entry asks you to set it («у Nova теперь сайт …», «описание Nova: …», «статус Atlas: на паузе»); news about it that names no part of its entry («ура, Nova вышла!») is not_a_request. Merging it with another project («слей Atlas Mobile в Atlas», «объедини Atlas и Nova», «смержь их», "merge Nova into Atlas"), getting rid of a duplicate («удали дубль Atlas»), renaming it («переименуй Atlas в Atlas Pro»), hiding or deleting it, or changing its authors is not for the chat, yet a request for it is still edit, with project_in_app {ref, value}: value is what they ask for, one of ${IN_APP_ASKS.join(", ")} (a duplicate they want gone is merge, never remove), and the bot tells them where it is done; a merge is one op, whichever projects it names, and needs no project picked. Their card's own rows (field project, link) stay add, remove and replace.
+- A project of theirs (p…) has its own catalog entry, shown after it, which its authors change by asking you: set_project_tagline, the one line that says what it is («описание Nova: трекер привычек с ИИ» → «трекер привычек с ИИ»); set_project_status, whose value is one of idea, in_progress, launched, paused, abandoned («идея» → idea; «в работе», «пилю», «делаю» → in_progress; «запущен», «вышел», «релиз», «в проде» → launched; «на паузе», «заморозил» → paused; «заброшен», «бросил», «закрыл» → abandoned); add_project_stack and remove_project_stack, one technology each («добавь в стек Relic Swift», «убери из стека Atlas PHP»: the one on its stack); set_project_repo and set_project_site, the link as they wrote it («у Nova теперь сайт https://nova.example»); remove_project_repo and remove_project_site. Telling you a new value for a part of its entry asks you to set it («у Nova теперь сайт …», «описание Nova: …», «статус Atlas: на паузе»); news about it that names no part of its entry («ура, Nova вышла!») is not_a_request. Its authors also rename it, take it out of the catalog and merge a duplicate of it into another project of theirs, each done only after they confirm with a tap: rename_project {ref, value: the new name exactly as they wrote it} («переименуй Atlas в Atlas Pro», "rename Nova to Nova AI"); remove_project {ref} («удали проект Nova», «убери Nova из каталога», "delete Nova"); merge_project {ref: the project that goes away, value: the p… it goes into, or that project's name as they wrote it} («слей Atlas Mobile в Atlas», «Atlas Mobile — дубль Atlas», "merge Nova into Atlas": Atlas Mobile and Nova go away). A duplicate they want gone is merged into the project it duplicates, never removed («удали дубль Atlas» with the duplicate named: merge_project); a merge that says neither which goes into which («объедини Atlas и Nova», «смержь их») is merge_project {ref: null, value: null}. A rename that gives no new name («переименуй Atlas») is rename_project {ref, value: null}, and the bot asks for it. Changing its authors is not for the chat: such a request is still edit, with project_in_app {ref, value}: value is what they ask for, one of ${IN_APP_ASKS.join(", ")}, and the bot tells them where it is done or that nobody does it. Their card's own rows (field project, link) stay add, remove and replace.
 - ref of a project op: the one of their p… they name; else the one <they_reply_to> is about; else, for a request about you yourself («поменяй себе статус», «твой стек»), their project named like you; else, when they have only one project, that one.
 - field: role | stack | expertise | interest | project | link | timezone (a city) | looking_for | can_help; null when not needed.
 - value of every op but add_note, set_project_status and project_in_app: exactly what they said, never more: a technology, a role, a city in the nominative (в Варшаве → Варшава, no country added), a link as they wrote it; technologies in their usual Latin spelling (питон → Python).
@@ -453,6 +462,9 @@ const TEXTS: Record<Language, Record<string, string>> = {
     aboutOthers: "🔒 Чужие карточки не меняю: каждый правит свою сам.",
     othersNotes: "🔒 Чужие заметки не трогаю: их пишет и удаляет только автор.",
     othersProject: "🔒 Проект меняют только его авторы: кто они, видно в Mini App (/app).",
+    renameLabel: "новое имя",
+    removeLabel: "убрать из каталога",
+    mergeLabel: "слияние",
     othersProjectNotes: "🔒 Заметки к проекту пишут только его авторы: кто они, видно в Mini App (/app).",
     fakeClaim: "На слово ничего не подтверждаю: что изменено, говорят только мои квитанции под запросами.",
     redo: "↪️ Вернуть",
@@ -500,6 +512,9 @@ const TEXTS: Record<Language, Record<string, string>> = {
     aboutOthers: "🔒 I don't change other people's cards: everyone edits their own.",
     othersNotes: "🔒 I don't touch other people's notes: only their author writes or removes them.",
     othersProject: "🔒 Only a project's authors change it: the Mini App (/app) shows who they are.",
+    renameLabel: "new name",
+    removeLabel: "out of the catalog",
+    mergeLabel: "merge",
     othersProjectNotes: "🔒 Only a project's authors write notes on it: the Mini App (/app) shows who they are.",
     fakeClaim: "I confirm nothing on request: only my receipts under requests say what changed.",
     redo: "↪️ Redo",
@@ -538,7 +553,7 @@ const STATUS_NAMES: Record<Language, Record<ProjectStatus, string>> = {
 };
 
 /** Why a change to a project of theirs was not made. */
-type ProjectProblem = "not_author" | "which_project" | "bad_status" | "not_on_project" | "stack_full" | "project_same" | "names_someone_on_project";
+type ProjectProblem = "not_author" | "which_project" | "which_merge" | "which_name" | "bad_status" | "not_on_project" | "stack_full" | "project_same" | "names_someone_on_project" | "same_name" | "name_taken" | "same_project";
 
 const PROBLEMS: Record<
   Language,
@@ -570,6 +585,11 @@ const PROBLEMS: Record<
     not_on_project: "такого у проекта нет",
     stack_full: `в стеке уже ${MAX_STACK_ITEMS} пунктов`,
     project_same: "у проекта уже так",
+    same_name: "он уже так и называется",
+    name_taken: "так уже называется другой проект",
+    same_project: "это один и тот же проект",
+    which_merge: "не понял, какой проект в какой слить",
+    which_name: "не сказано, как его назвать",
     names_someone_on_project: "о людях, кроме его авторов, в проект не пишу",
   },
   English: {
@@ -595,6 +615,11 @@ const PROBLEMS: Record<
     not_on_project: "the project has no such entry",
     stack_full: `the stack has ${MAX_STACK_ITEMS} items already`,
     project_same: "the project says that already",
+    same_name: "it is called that already",
+    name_taken: "another project has that name",
+    same_project: "that is one and the same project",
+    which_merge: "which project goes into which is not clear",
+    which_name: "the new name is not given",
     names_someone_on_project: "nobody but its authors goes on a project",
   },
 };
@@ -659,21 +684,21 @@ const WISH_PROBLEMS: Record<Language, Record<WishProblem | "twice" | "too_many" 
 const IN_APP_TEXTS: Record<Language, Record<InAppAsk | "any", string>> = {
   Russian: {
     merge:
-      "🔀 Слить проекты можно в Mini App (/app): на странице дубля Edit → «A duplicate of» → Merge, и его голоса, сигналы и авторы перейдут; это может автор обоих проектов или владелец бота, а явные дубли еженедельная чистка сливает сама.",
-    rename: "📱 Переименовать проект можно в Mini App (/app): на его странице Edit → Name.",
+      "🔀 Если один из проектов не твой, слить их может автор обоих или владелец бота в Mini App (/app): на странице дубля Edit → «A duplicate of» → Merge, и его голоса, сигналы и авторы перейдут, а явные дубли еженедельная чистка сливает сама.",
+    rename: "✏️ Скажи, как назвать проект, и я переименую его после твоего подтверждения; или переименуй сам в Mini App (/app): Edit → Name.",
     remove:
-      "📱 Убрать проект из каталога можно в Mini App (/app): на его странице Edit → Delete project, а дубль лучше слить там же через «A duplicate of», чтобы его голоса и сигналы не пропали.",
+      "🗑 Убрать свой проект из каталога я могу после твоего подтверждения, а дубль лучше слить с проектом, который он повторяет, чтобы его голоса и сигналы не пропали.",
     authors: "🔒 Авторов проекта по просьбе не меняет никто, ни я, ни Mini App.",
-    any: "📱 Переименовать проект, слить его с дублем или убрать из каталога можно в Mini App (/app), на его странице, а авторов по просьбе не меняет никто.",
+    any: "📱 Переименовать свой проект, слить его дубль с другим своим или убрать его из каталога я могу после твоего подтверждения, а авторов по просьбе не меняет никто.",
   },
   English: {
     merge:
-      "🔀 Projects are merged in the Mini App (/app): Edit → “A duplicate of” → Merge on the duplicate's page, and its votes, signals and authors move over; an author of both projects or a bot owner can do it, and the weekly clean-up merges plain duplicates on its own.",
-    rename: "📱 A project is renamed in the Mini App (/app): Edit → Name on its page.",
+      "🔀 When one of the projects isn't yours, an author of both or a bot owner merges them in the Mini App (/app): Edit → “A duplicate of” → Merge on the duplicate's page, and its votes, signals and authors move over, while the weekly clean-up merges plain duplicates on its own.",
+    rename: "✏️ Tell me the project's new name and I'll rename it once you confirm; or rename it yourself in the Mini App (/app): Edit → Name.",
     remove:
-      "📱 A project leaves the catalog in the Mini App (/app): Edit → Delete project on its page, but a duplicate is better merged there under “A duplicate of”, so that its votes and signals aren't lost.",
+      "🗑 I take a project of yours out of the catalog once you confirm, but a duplicate is better merged into the project it repeats, so that its votes and signals aren't lost.",
     authors: "🔒 Nobody changes a project's authors on request, neither I nor the Mini App.",
-    any: "📱 A project is renamed, merged with its duplicate or taken out of the catalog in the Mini App (/app), on its page, and nobody changes its authors on request.",
+    any: "📱 I rename a project of yours, merge its duplicate into another of yours or take it out of the catalog once you confirm, and nobody changes its authors on request.",
   },
 };
 
@@ -690,16 +715,16 @@ export function inAppLines(asked: Set<InAppAsk>, language: Language): string[] {
 const MERGED_TEXTS: Record<Language, Record<"llm" | "user" | "admin" | "owner" | "unknown", string>> = {
   Russian: {
     llm: "🔀 {duplicate} уже слит в {project} {day} еженедельной чисткой, и его голоса, сигналы и авторы теперь у {project}.",
-    user: "🔀 {duplicate} уже слит в {project} {day} в Mini App ({name}), и его голоса, сигналы и авторы теперь у {project}.",
-    admin: "🔀 {duplicate} уже слит в {project} {day} в Mini App (владелец бота {name}), и его голоса, сигналы и авторы теперь у {project}.",
-    owner: "🔀 {duplicate} уже слит в {project} {day} в Mini App (владелец бота), и его голоса, сигналы и авторы теперь у {project}.",
+    user: "🔀 {duplicate} уже слит в {project} {day} ({name}), и его голоса, сигналы и авторы теперь у {project}.",
+    admin: "🔀 {duplicate} уже слит в {project} {day} (владелец бота {name}), и его голоса, сигналы и авторы теперь у {project}.",
+    owner: "🔀 {duplicate} уже слит в {project} {day} (владелец бота), и его голоса, сигналы и авторы теперь у {project}.",
     unknown: "🔀 {duplicate} уже слит в {project} {day}, и его голоса, сигналы и авторы теперь у {project}.",
   },
   English: {
     llm: "🔀 {duplicate} was merged into {project} on {day} by the weekly clean-up: its votes, signals and authors are {project}'s now.",
-    user: "🔀 {duplicate} was merged into {project} on {day} in the Mini App, by {name}: its votes, signals and authors are {project}'s now.",
-    admin: "🔀 {duplicate} was merged into {project} on {day} in the Mini App, by {name}, a bot owner: its votes, signals and authors are {project}'s now.",
-    owner: "🔀 {duplicate} was merged into {project} on {day} in the Mini App, by a bot owner: its votes, signals and authors are {project}'s now.",
+    user: "🔀 {duplicate} was merged into {project} on {day} by {name}: its votes, signals and authors are {project}'s now.",
+    admin: "🔀 {duplicate} was merged into {project} on {day} by {name}, a bot owner: its votes, signals and authors are {project}'s now.",
+    owner: "🔀 {duplicate} was merged into {project} on {day} by a bot owner: its votes, signals and authors are {project}'s now.",
     unknown: "🔀 {duplicate} was merged into {project} on {day}: its votes, signals and authors are {project}'s now.",
   },
 };
@@ -945,7 +970,8 @@ const withoutBotMentions = (text: string, botNames: string[]) =>
   text.replace(/@(\w+)/g, (mention, username: string) => (botNames.some((name) => name.toLowerCase() === username.toLowerCase()) ? " " : mention));
 
 /** What is missing from a change to a project of theirs that could not be made: which project, or which status. */
-type ProjectMissing = "project" | "status";
+/** What a request about a project of theirs lacks: which project, which status, which of two goes into which, or the new name. */
+type ProjectMissing = "project" | "status" | "merge" | "name";
 
 interface Resolved {
   ops: OwnOp[];
@@ -961,6 +987,8 @@ interface Resolved {
   missingOnly: number;
   /** The lines that say where what only the Mini App does to a project is done (inAppLines), or who changes someone else's. */
   inApp: string[];
+  /** A merge, a new name or a removal of a project of theirs, which waits for their tap (src/bot/project-asks.ts). */
+  projectAsks: ProjectAsk[];
 }
 
 /**
@@ -989,7 +1017,7 @@ export async function resolveOps(
   const aliases = new Map(card.aliases.map((alias, index) => [`a${index + 1}`, alias]));
   const memos = new Map(card.memos.map((memo, index) => [`n${index + 1}`, memo]));
   const projects = new Map(card.projects.map((project, index) => [`p${index + 1}`, project]));
-  const out: Resolved = { ops: [], lines: [], problems: [], needsTap: false, askCity: null, pick: false, missing: new Set(), missingOnly: 0, inApp: [] };
+  const out: Resolved = { ops: [], lines: [], problems: [], needsTap: false, askCity: null, pick: false, missing: new Set(), missingOnly: 0, inApp: [], projectAsks: [] };
   const chars = noteChars(result.ops.filter((op) => op.action === "add_note").length);
   /** Places the request names: a zone to set, or a city on the card whose zones the card keeps and the zone follows. */
   const places: { value: string; op: Extract<OwnOp, { action: "add" | "replace" }> | null }[] = [];
@@ -998,7 +1026,7 @@ export async function resolveOps(
   const lacking = (what: string, missing: ProjectMissing) => {
     out.missing.add(missing);
     out.missingOnly += 1;
-    refuse(what, problems[missing === "project" ? "which_project" : "bad_status"]);
+    refuse(what, problems[missing === "project" ? "which_project" : missing === "merge" ? "which_merge" : missing === "name" ? "which_name" : "bad_status"]);
   };
   const named = (text: string) => groundedIn(text, words) || wordsOfGrounded(text, words);
   const wishing = result.ops.some(isWishOp)
@@ -1044,18 +1072,107 @@ export async function resolveOps(
   /** What the request asks that only the Mini App does, or nobody does; and whether it asks it of someone else's project. */
   const inApp = { asked: new Set<InAppAsk>(), own: false, othersOnly: false };
   /**
-   * A request only the Mini App does, or nobody does, changes nothing here, so it needs no project picked: the reply says
-   * where it is done. A merge is told so whoever's projects it names, since it needs an author of both or an owner;
-   * anything else asked of someone else's project alone is told that only its authors change it.
+   * A request the reading could not carry as a merge, a new name or a removal of its own, or one about a project's authors.
+   * A merge among projects of theirs alone lacks only which goes into which; any other is told where it is done, since it
+   * needs an author of both or an owner. A removal or a rename of a project of theirs waits for their tap like any other,
+   * and anything asked of someone else's project alone is told that only its authors change it.
    */
   const inAppOp = async (ref: string | null, value: string): Promise<void> => {
     const asked = inAppAsked(newest, value);
-    if (!asked.has("merge") && (await targetOf(ref === null || ref === PICK_REF ? undefined : projects.get(ref))) === "not_author") {
+    // A merge among projects of theirs alone lacks only which goes into which, and the answer asks it.
+    if (asked.has("merge") && card.projects.length >= 2 && (await projectsNamedIn([words, pointedAt ?? ""])).others === 0) {
+      lacking(TEXTS[language].mergeLabel!, "merge");
+      asked.delete("merge");
+      if (asked.size === 0) return;
+    }
+    const target = asked.has("merge") ? undefined : await targetOf(ref === null || ref === PICK_REF ? undefined : projects.get(ref));
+    if (target === "not_author") {
       inApp.othersOnly = true;
       return;
     }
+    // A removal of a project of theirs needs nothing more than which one, and a rename only its new name, which the
+    // answer asks: both wait for their tap like any other.
+    if (asked.size === 1 && asked.has("remove") && target && target !== "which_project") return projectAskOp("remove_project", ref, "");
+    if (asked.size === 1 && asked.has("rename") && target && target !== "which_project") return projectAskOp("rename_project", ref, "");
     inApp.own = true;
     for (const ask of asked) inApp.asked.add(ask);
+  };
+  /**
+   * A new name for a project of theirs, its removal, or the merge of one of theirs into another of theirs: what their
+   * words name, checked here and checked again at their tap, which alone carries it out. A merge with someone else's
+   * project is told where it is done, a merge that does not say which goes into which is asked, and the rest asked of
+   * someone else's project is told who changes it.
+   */
+  const projectAskOp = async (action: ProjectAskAction, ref: string | null, value: string): Promise<void> => {
+    const texts = TEXTS[language];
+    const label = texts[action === "rename_project" ? "renameLabel" : action === "remove_project" ? "removeLabel" : "mergeLabel"]!;
+    if (action === "merge_project") {
+      const named = await projectsNamedIn([words, pointedAt ?? ""]);
+      const pick = (key: string | null): OwnProject | undefined => {
+        if (!key) return undefined;
+        const byRef = projects.get(key);
+        if (byRef) return byRef;
+        return card.projects.find((project) => nameKey(project.name) === nameKey(key) || nameKey(foldMixedScript(project.name)) === nameKey(foldMixedScript(key)));
+      };
+      const from = pick(ref);
+      const into = pick(value);
+      // Only projects their words name, each apart from a longer name of theirs they name («слей Atlas Mobile» names no
+      // Atlas): the reading's pair is never taken on its word alone.
+      const ownNamed = async (project: OwnProject | undefined): Promise<boolean> => {
+        if (project === undefined || !named.own.includes(project)) return false;
+        const longer = named.own.filter((other) => other !== project && nameKey(other.name).includes(nameKey(project.name)));
+        if (longer.length === 0) return true;
+        const apart = (text: string) => longer.reduce((rest, other) => rest.split(new RegExp(other.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu")).join(" "), text);
+        return (await projectsNamedIn([apart(words), apart(pointedAt ?? "")])).own.includes(project);
+      };
+      if ((await ownNamed(from)) && (await ownNamed(into)) && from !== into) {
+        out.projectAsks.push({ op: "merge", projectId: from!.id, name: from!.name, intoId: into!.id, intoName: into!.name });
+        return;
+      }
+      if (from && into && from === into) return refuse(`${label} ${quote(from.name)}`, problems.same_project);
+      if (named.others) {
+        inApp.own = true;
+        inApp.asked.add("merge");
+        return;
+      }
+      return lacking(label, "merge");
+    }
+    const target = await targetOf(ref === null || ref === PICK_REF ? undefined : projects.get(ref));
+    if (target === "which_project") return lacking(label, "project");
+    if (target === "not_author") {
+      inApp.othersOnly = true;
+      return;
+    }
+    const project = target;
+    const about = `${escapeHtml(truncate(project.name, 60))}, ${label}`;
+    if (action === "remove_project") {
+      // A duplicate they want gone is merged, and taking themselves off its authors removes no project.
+      const asked = inAppAsked(newest, "remove");
+      if (asked.has("merge") && card.projects.length >= 2) return lacking(texts.mergeLabel!, "merge");
+      if (asked.has("merge")) {
+        inApp.own = true;
+        inApp.asked.add("merge");
+        return;
+      }
+      if (asked.has("authors")) {
+        inApp.own = true;
+        inApp.asked.add("authors");
+        return;
+      }
+      if (!out.projectAsks.some((ask) => ask.projectId === project.id)) out.projectAsks.push({ op: "remove", projectId: project.id, name: project.name });
+      return;
+    }
+    // A rename that gives no new name lacks only that, and the answer asks it.
+    if (!value) return lacking(about, "name");
+    const beside = others.filter((other) => !project.coauthor_ids.includes(other.id));
+    const problem = valueProblem(value, words, beside, "project_name");
+    if (problem) return refuse(`${about} ${quote(value || "?")}`, problems[problem === "names_someone" ? "names_someone_on_project" : problem]);
+    const to = cleanText(value);
+    if (nameKey(to) === nameKey(project.name)) return refuse(`${about} ${quote(to)}`, problems.same_name);
+    const [taken] = await sql`
+      SELECT 1 FROM projects WHERE chat_id = ${subject.chatId} AND id <> ${project.id} AND NOT hidden AND (lower(name) = lower(${to}) OR slug = ${slugify(to)}) LIMIT 1`;
+    if (taken) return refuse(`${about} ${quote(to)}`, problems.name_taken);
+    out.projectAsks.push({ op: "rename", projectId: project.id, name: project.name, to });
   };
   /** A change to a project's entry: only to a project of theirs, with values from their own words only. */
   const projectOp = async (action: ProjectAction, ref: string | null, value: string): Promise<void> => {
@@ -1129,7 +1246,9 @@ export async function resolveOps(
       continue;
     }
     const value = op.value === null ? "" : cleanText(op.value);
-    if (op.action === "project_in_app") {
+    if (isProjectAskAction(op.action)) {
+      await projectAskOp(op.action, op.ref, value);
+    } else if (op.action === "project_in_app") {
       await inAppOp(op.ref, value);
     } else if (isProjectAction(op.action)) {
       await projectOp(op.action, op.ref, value);
@@ -1819,10 +1938,15 @@ export function createSelfEdits(deps: SelfEditDeps): SelfEdits {
   const previewWaiting = async (question: Question, userId: number): Promise<string | undefined> => {
     const replied = realReply(question.message);
     if (!replied || replied.from?.id !== question.me.id) return undefined;
+    // A card change, or a project's merge, new name or removal (src/bot/project-asks.ts), that waits for a tap.
     const [preview] = await sql<{ user_id: number }[]>`
-      SELECT user_id FROM self_edits
-      WHERE chat_id = ${question.chatId} AND receipt_msg_id = ${replied.message_id} AND status = 'proposed' AND created_at > now() - ${`${UNDO_HOURS} hours`}::interval
-      ORDER BY id DESC LIMIT 1`;
+      SELECT user_id FROM (
+        SELECT id, user_id, created_at FROM self_edits WHERE chat_id = ${question.chatId} AND receipt_msg_id = ${replied.message_id} AND status = 'proposed'
+        UNION ALL
+        SELECT id, user_id, created_at FROM project_asks WHERE chat_id = ${question.chatId} AND receipt_msg_id = ${replied.message_id} AND status = 'proposed'
+      ) AS waiting
+      WHERE created_at > now() - ${`${UNDO_HOURS} hours`}::interval
+      ORDER BY created_at DESC LIMIT 1`;
     if (!preview) return undefined;
     return preview.user_id === userId ? PREVIEW_WAITS : OTHERS_PREVIEW;
   };
@@ -2046,8 +2170,15 @@ export function createSelfEdits(deps: SelfEditDeps): SelfEdits {
     // what else it names to merge is still told where merging is done.
     const merged = MERGE_CUE.test(asked) && !NOTES_CUE.test(asked) ? await mergedAlready(sql, chatId, [asked, pointed?.text], language, config.DISPLAY_TIMEZONE) : undefined;
     const mergedLines = merged?.lines.length ? [...merged.lines, ...(merged.rest ? [IN_APP_TEXTS[language].merge] : [])] : undefined;
-    const asksOnlyMerges = result.ops.every((op) => op.action === "project_in_app" && [...inAppAsked(asked, op.value)].every((ask) => ask === "merge"));
-    if (mergedLines && asksOnlyMerges && (result.kind === "edit" || result.kind === "unclear" || result.kind === "about_others")) {
+    const asksOnlyMerges = result.ops.every(
+      (op) => op.action === "merge_project" || (op.action === "project_in_app" && [...inAppAsked(asked, op.value)].every((ask) => ask === "merge")),
+    );
+    // A pair of shown projects of theirs the request merges beside it still gets its preview, the history line with it.
+    const ownByKey = (key: string | null) => (key === null ? undefined : (projectByRef(card, key) ?? card.projects.find((project) => nameKey(project.name) === nameKey(key))));
+    const ownPairs = mergedLines && asksOnlyMerges && result.kind === "edit"
+      ? result.ops.filter((op) => op.action === "merge_project" && ownByKey(op.ref) !== undefined && ownByKey(op.value) !== undefined && ownByKey(op.ref) !== ownByKey(op.value))
+      : [];
+    if (mergedLines && asksOnlyMerges && ownPairs.length === 0 && (result.kind === "edit" || result.kind === "unclear" || result.kind === "about_others")) {
       return refuse(result.kind === "about_others" ? result.kind : "edit", mergedLines.map(escapeHtml).join("\n"));
     }
     if (result.kind === "redo") {
@@ -2078,9 +2209,12 @@ export function createSelfEdits(deps: SelfEditDeps): SelfEdits {
       return void (result.also_asks && answer(lines.join("; ")));
     }
     if (result.kind === "unclear") {
-      // A merge of projects needs nothing more from them: where it is done is the whole reply.
+      // A merge of two projects of theirs needs only which goes into which, which the answer asks; any other merge is
+      // told where it is done.
       if (MERGE_CUE.test(asked) && !NOTES_CUE.test(asked) && (PROJECT_WORD.test(asked) || (await projectsIn(asked, pointed?.text ?? "")).length > 0)) {
-        return refuse("edit", escapeHtml(IN_APP_TEXTS[language].merge));
+        if (card.projects.length < 2) return refuse("edit", escapeHtml(IN_APP_TEXTS[language].merge));
+        await done("unclear", "answered");
+        return answer(projectUnclear(new Set(["merge"]), card.projects));
       }
       // No set phrase to repeat: the answer asks, in a line, for just what is missing.
       await done("unclear", "answered");
@@ -2106,8 +2240,11 @@ export function createSelfEdits(deps: SelfEditDeps): SelfEdits {
       return refuse("edit", escapeHtml(texts.seeded!));
     }
 
-    /** Checks a reading's operations, then applies them, asks to confirm them, or asks which project its notes go on. */
-    const carryOut = async (request: SelfEditResult, pointedAt: string | undefined, answered: boolean): Promise<void> => {
+    /**
+     * Checks a reading's operations, then applies them, asks to confirm them, or asks which project its notes go on;
+     * `history` is what the catalog's log says of a duplicate merged already, said beside a preview of their own merge.
+     */
+    const carryOut = async (request: SelfEditResult, pointedAt: string | undefined, answered: boolean, history: string[] = []): Promise<void> => {
       // Once the answer to the message is out, only the receipt is left to say, and a refusal is a message of its own.
       const alsoAsks = request.also_asks && !answered;
       const refusing: RefusalRoute = answered ? "post" : refusalRoute("edit", asked, request.also_asks);
@@ -2127,6 +2264,24 @@ export function createSelfEdits(deps: SelfEditDeps): SelfEdits {
       const askedCity = async () => {
         if (resolved.askCity) await sql`UPDATE self_edits SET asked_city = ${resolved.askCity.place} WHERE id = ${id}`;
       };
+      if (resolved.projectAsks.length) {
+        // A merge, a new name or a removal is a preview of its own that waits for their tap; when nothing else is
+        // asked, the rest of the reply goes with it.
+        const alone = resolved.ops.length === 0 && !cityLine;
+        const preview = await proposeProjectAsks(
+          sql,
+          (html, keyboard) => reply(api, question, html, keyboard),
+          { chatId, userId: subject.userId, tgId: subject.tgId, msgId: message.message_id },
+          resolved.projectAsks,
+          language,
+          `${alone ? refusals : ""}${history.length ? `\n\n${history.map(escapeHtml).join("\n")}` : ""}`,
+        );
+        log(`[self-edit] chat ${chatId}: user ${subject.userId} asked for ${resolved.projectAsks.map((ask) => ask.op).join(", ")}, waiting for their tap (msg ${message.message_id})`);
+        if (alone) {
+          await done("edit", "answered", { receipt: preview.messageId });
+          return void (alsoAsks && answer(`${NOTHING_CHANGED} yet: the bot asked them to confirm with a tap: ${plainText(preview.html)}`));
+        }
+      }
       if (resolved.ops.length === 0) {
         // A change to a project of theirs that lacks only which project or which status gets no reply of its own: the
         // answer asks for just that, and a reply to it is read with the request.
@@ -2175,6 +2330,7 @@ export function createSelfEdits(deps: SelfEditDeps): SelfEdits {
       if (alsoAsks) answer(`${changeLines(applied, language).join("; ")}${refusals ? `; the bot's reply also said: ${plainText(refusals)}` : ""}${cityLine ? `; ${ASKED_CITY}` : ""}`);
     };
 
+    if (ownPairs.length) return carryOut({ ...result, ops: ownPairs }, pointed?.text, false, merged?.lines ?? []);
     if (!result.ops.some(waitsForAnswer)) return carryOut(result, pointed?.text, false);
     const target = result.ops.find(waitsForAnswer)?.ref ?? null;
     const named = target && target !== PICK_REF ? projectByRef(card, target) : undefined;

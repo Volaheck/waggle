@@ -9,6 +9,8 @@ export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 
 /** A person's edit keeps within these, wherever it is made. */
 export const MAX_PROJECT_TAGLINE_CHARS = 200;
+/** A project's name, as a rename keeps it. */
+export const MAX_PROJECT_NAME_CHARS = 80;
 export const MAX_STACK_ITEM_CHARS = 40;
 export const MAX_STACK_ITEMS = 20;
 
@@ -740,7 +742,7 @@ export async function renameProject(
   sql: Sql,
   input: { chatId: number; projectId: number; name: string; source: "user" | "admin" | "llm"; actorUserId: number | null },
 ): Promise<{ outcome: RenameOutcome; project?: Project; clash?: string }> {
-  const name = input.name.trim().replace(/\s+/g, " ").slice(0, 80);
+  const name = input.name.trim().replace(/\s+/g, " ").slice(0, MAX_PROJECT_NAME_CHARS);
   return sql.begin(async (tx) => {
     await lockChatProjects(tx, input.chatId);
     const [current] = await tx<Project[]>`
@@ -852,10 +854,36 @@ export async function canEditProject(sql: Sql, projectId: number, userId: number
   return Boolean(member);
 }
 
-export async function hideProject(sql: Sql, projectId: number, actorUserId: number): Promise<void> {
-  const hidden = await sql`UPDATE projects SET hidden = true, updated_at = now() WHERE id = ${projectId} AND NOT hidden RETURNING id`;
-  if (hidden.length === 0) return;
-  await sql`INSERT INTO change_log (entity, entity_id, op, source, actor_user_id) VALUES ('project', ${projectId}, 'hide', 'user', ${actorUserId})`;
+/** Takes a project out of the catalog: the history's row of it, or null when it was out already. */
+export async function hideProject(sql: Sql, projectId: number, actorUserId: number): Promise<number | null> {
+  return sql.begin(async (tx) => {
+    const hidden = await tx`UPDATE projects SET hidden = true, updated_at = now() WHERE id = ${projectId} AND NOT hidden RETURNING id`;
+    if (hidden.length === 0) return null;
+    const [logged] = await tx<{ id: number }[]>`
+      INSERT INTO change_log (entity, entity_id, op, source, actor_user_id) VALUES ('project', ${projectId}, 'hide', 'user', ${actorUserId}) RETURNING id`;
+    return Number(logged!.id);
+  });
+}
+
+/**
+ * Brings a project taken out of the catalog back into it, while that removal (`hiddenAs`, its row in the history) is
+ * still the last thing done to it, none other since (a merge into another, a restore, a removal by someone else), and
+ * no shown project of the chat has taken its name meanwhile.
+ */
+export async function restoreProject(sql: Sql, chatId: number, projectId: number, actorUserId: number, hiddenAs: number): Promise<boolean> {
+  return sql.begin(async (tx) => {
+    await lockChatProjects(tx, chatId);
+    const [project] = await tx<{ id: number }[]>`
+      SELECT p.id FROM projects p
+      WHERE p.id = ${projectId} AND p.chat_id = ${chatId} AND p.hidden
+        AND (SELECT l.id FROM change_log l WHERE l.entity = 'project' AND l.entity_id = p.id AND l.op IN ('hide', 'restore', 'merged_into') ORDER BY l.id DESC LIMIT 1) = ${hiddenAs}
+        AND NOT EXISTS (SELECT 1 FROM projects x WHERE x.chat_id = p.chat_id AND x.id <> p.id AND NOT x.hidden AND (lower(x.name) = lower(p.name) OR x.slug = p.slug))
+      FOR UPDATE OF p`;
+    if (!project) return false;
+    await tx`UPDATE projects SET hidden = false, updated_at = now() WHERE id = ${projectId}`;
+    await tx`INSERT INTO change_log (entity, entity_id, op, source, actor_user_id) VALUES ('project', ${projectId}, 'restore', 'user', ${actorUserId})`;
+    return true;
+  });
 }
 
 export async function setMemberRole(sql: Sql, projectId: number, userId: number, role: string | null): Promise<void> {
@@ -886,6 +914,8 @@ export type MergedBy = { source: "llm" } | { source: "user" | "admin"; actorUser
 export async function mergeProjects(sql: Sql, chatId: number, intoSlug: string, fromSlugs: string[], by: MergedBy): Promise<number> {
   const actorUserId = by.source === "llm" ? null : by.actorUserId;
   return sql.begin(async (tx) => {
+    // One merge of a chat at a time: two of one pair the other way round (the clean-up's and a member's) would deadlock.
+    await lockChatProjects(tx, chatId);
     const [into] = await tx<Project[]>`SELECT * FROM projects WHERE chat_id = ${chatId} AND slug = ${intoSlug} AND NOT hidden FOR UPDATE`;
     if (!into) return 0;
     const from = await tx<Project[]>`SELECT * FROM projects WHERE chat_id = ${chatId} AND slug = ANY(${fromSlugs}) AND slug <> ${intoSlug} AND NOT hidden FOR UPDATE`;

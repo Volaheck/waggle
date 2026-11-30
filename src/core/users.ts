@@ -241,9 +241,13 @@ export async function setOptOut(sql: Sql, userId: number, optedOut: boolean, cha
 
 /**
  * Opting out leaves nothing to confirm or undo, and no card values in the requests' records: nor their wish for the whole
- * chat in the record of an admin who took it back, which an Undo would otherwise bring back.
+ * chat in the record of an admin who took it back, which an Undo would otherwise bring back. A preview of a project's
+ * merge, new name or removal that still waits for their tap goes too.
  */
 async function dropCardRequests(tx: Queryable, userId: number, chatId: number | null): Promise<void> {
+  await tx`
+    UPDATE project_asks SET status = 'cancelled', decided_at = now()
+    WHERE user_id = ${userId} AND status = 'proposed' AND (${chatId}::bigint IS NULL OR chat_id = ${chatId}::bigint)`;
   await tx`
     UPDATE self_edits SET status = CASE WHEN status IN ('proposed', 'applied') THEN 'refused' ELSE status END, plan = NULL, applied = NULL, asked_city = NULL
     WHERE user_id = ${userId} AND (${chatId}::bigint IS NULL OR chat_id = ${chatId}::bigint)`;
