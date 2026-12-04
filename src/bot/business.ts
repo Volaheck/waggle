@@ -25,7 +25,7 @@ import type { Sql } from "../core/db.js";
 import { portraitOf, savePortraitLine } from "../core/portrait.js";
 import { escapeHtml, truncate } from "../core/text.js";
 import { reminderButtons, reminderLine } from "../worker/business-reminders.js";
-import { clampTelegram, countOf, formatDate } from "./format.js";
+import { clampTelegram, countOf, formatDate, formatDateYear } from "./format.js";
 import type { BotContext } from "./kit.js";
 
 /** One report stays well below Telegram's 4096 characters. */
@@ -260,6 +260,7 @@ export function registerBusiness(bot: Bot<BotContext>, deps: { sql: Sql; config:
       chatName: chatName(message.chat as Chat.PrivateChat),
       text,
       sentAt: new Date(message.date * 1000),
+      replyToMsgId: message.reply_to_message?.message_id ?? null,
     });
   };
 
@@ -329,7 +330,7 @@ export function registerBusiness(bot: Bot<BotContext>, deps: { sql: Sql; config:
 
   // ---------- Reminders: buttons and the list ----------
 
-  bot.callbackQuery(/^bzr:(done|drop|hour|tomorrow):(\d+)$/, async (ctx) => {
+  bot.callbackQuery(/^bzr:(done|drop|hour|tomorrow|week):(\d+)$/, async (ctx) => {
     const [, action, rawId] = ctx.match;
     const reminder = isOwner(ctx.from.id) ? await reminderForOwner(sql, Number(rawId), ctx.from.id) : undefined;
     if (!reminder) return ctx.answerCallbackQuery({ text: "This reminder is gone" });
@@ -340,9 +341,9 @@ export function registerBusiness(bot: Bot<BotContext>, deps: { sql: Sql; config:
       outcome = action === "done" ? `✅ ${line}` : `✖ <s>${line}</s>`;
     } else {
       const at =
-        action === "hour" ? new Date(Date.now() + 60 * 60 * 1000) : zonedTime(addDays(localDate(new Date(), timeZone), 1), "10:00", timeZone);
+        action === "hour" ? new Date(Date.now() + 60 * 60 * 1000) : zonedTime(addDays(localDate(new Date(), timeZone), action === "week" ? 7 : 1), "10:00", timeZone);
       await setReminderStatus(sql, reminder.id, "open", at);
-      outcome = `⏰ ${line}\nAgain ${formatDate(at, timeZone)}.`;
+      outcome = `⏰ ${line}\nAgain ${formatDateYear(at, timeZone)}.`;
     }
     await ctx.editMessageText(outcome, { parse_mode: "HTML" }).catch(() => {});
     await ctx.answerCallbackQuery();
@@ -359,7 +360,7 @@ export function registerBusiness(bot: Bot<BotContext>, deps: { sql: Sql; config:
     if (reminders.length === 0) return ctx.reply("Nothing to remind you of yet.");
     const shown = reminders.slice(0, 10);
     for (const reminder of shown) {
-      const when = reminder.status === "sent" ? "sent" : `reminder ${formatDate(reminder.remind_at, timeZone)}`;
+      const when = reminder.status === "sent" ? "sent" : `reminder ${formatDateYear(reminder.remind_at, timeZone)}`;
       await ctx.reply(clampTelegram(`${reminderLine(reminder, timeZone)}\n<i>${when}</i>`), { parse_mode: "HTML", reply_markup: reminderButtons(reminder.id) });
     }
     if (reminders.length > shown.length) await ctx.reply(`…and ${countOf(reminders.length - shown.length, "more")}.`);

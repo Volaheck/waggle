@@ -12,6 +12,8 @@ export interface DialogueLine {
   chatName: string;
   text: string;
   sentAt: Date;
+  /** The message of the same chat it replies to, if any. */
+  replyToMsgId?: number | null;
 }
 
 export interface Reminder {
@@ -35,8 +37,8 @@ const CLOSED_REMINDERS_KEEP_DAYS = 30;
 
 export async function saveDialogueLine(sql: Sql, line: DialogueLine): Promise<void> {
   await sql`
-    INSERT INTO business_dialogue (connection_id, chat_id, msg_id, from_owner, chat_name, text, sent_at)
-    VALUES (${line.connectionId}, ${line.chatId}, ${line.msgId}, ${line.fromOwner}, ${line.chatName}, ${line.text}, ${line.sentAt})
+    INSERT INTO business_dialogue (connection_id, chat_id, msg_id, from_owner, chat_name, text, sent_at, reply_to_msg_id)
+    VALUES (${line.connectionId}, ${line.chatId}, ${line.msgId}, ${line.fromOwner}, ${line.chatName}, ${line.text}, ${line.sentAt}, ${line.replyToMsgId ?? null})
     ON CONFLICT (connection_id, chat_id, msg_id) DO UPDATE SET text = excluded.text, chat_name = excluded.chat_name
     WHERE NOT business_dialogue.processed`;
 }
@@ -65,22 +67,31 @@ interface DialogueRow {
   chat_name: string;
   text: string;
   sent_at: Date;
+  reply_to_msg_id: number | null;
 }
 
+/**
+ * A chat's unread lines, with the lines read just before them as context, and with the earlier lines the unread ones
+ * reply to, however far back those are: an «ок» is read with the request it answers.
+ */
 export async function dialogueFor(sql: Sql, connectionId: string, chatId: number, limits: { pending: number; context: number }) {
   const pending = await sql<DialogueRow[]>`
-    SELECT msg_id, from_owner, chat_name, text, sent_at FROM business_dialogue
+    SELECT msg_id, from_owner, chat_name, text, sent_at, reply_to_msg_id FROM business_dialogue
     WHERE connection_id = ${connectionId} AND chat_id = ${chatId} AND NOT processed
     ORDER BY sent_at, msg_id LIMIT ${limits.pending}`;
   const first = pending[0];
-  const context = first
-    ? (
-        await sql<DialogueRow[]>`
-          SELECT msg_id, from_owner, chat_name, text, sent_at FROM business_dialogue
-          WHERE connection_id = ${connectionId} AND chat_id = ${chatId} AND processed AND sent_at <= ${first.sent_at}
-          ORDER BY sent_at DESC, msg_id DESC LIMIT ${limits.context}`
-      ).reverse()
-    : [];
+  if (!first) return { pending, context: [] };
+  const repliedTo = [...new Set(pending.flatMap((line) => (line.reply_to_msg_id === null ? [] : [line.reply_to_msg_id])))];
+  const context = await sql<DialogueRow[]>`
+    SELECT msg_id, from_owner, chat_name, text, sent_at, reply_to_msg_id FROM (
+      (SELECT * FROM business_dialogue
+       WHERE connection_id = ${connectionId} AND chat_id = ${chatId} AND processed AND sent_at <= ${first.sent_at}
+       ORDER BY sent_at DESC, msg_id DESC LIMIT ${limits.context})
+      UNION
+      (SELECT * FROM business_dialogue
+       WHERE connection_id = ${connectionId} AND chat_id = ${chatId} AND processed AND msg_id = ANY(${repliedTo}::bigint[]))
+    ) AS lines
+    ORDER BY sent_at, msg_id`;
   return { pending, context };
 }
 
@@ -220,19 +231,29 @@ export interface Commitment {
   date: string | null;
   /** Local HH:MM, or null. */
   time: string | null;
+  /** For a promise without a date: in how many days it makes sense to ask whether it was done, as its words suggest. */
+  checkInDays?: number | null;
 }
+
+/** A promise with no date and no hint of when: asked about after this many days. */
+export const UNDATED_CHECK_DAYS = 3;
+const MAX_CHECK_DAYS = 365;
 
 /**
  * When to remind about a commitment, and when it is due; null when every sensible moment has passed. A plan comes
  * two hours ahead, the owner's own promise an hour ahead (that morning without a time), the other side's promise
- * when it is due ("did they?"). A promise without a date comes the next morning.
+ * when it is due ("did they?"). A promise without a date comes in the morning after as many days as its words suggest
+ * (the next day for «скину», a week for «когда вернусь»): until 2026-12-04 every one of them came the next morning,
+ * whatever it waited on.
  */
 export function scheduleFor(item: Commitment, now: Date, timeZone: string): { dueAt: Date | null; dueHasTime: boolean; remindAt: Date } | null {
   const at = (date: string, time: string) => zonedTime(date, time, timeZone);
   const today = localDate(now, timeZone);
   if (!item.date) {
     if (item.kind === "plan") return null;
-    return { dueAt: null, dueHasTime: false, remindAt: at(addDays(today, 1), "10:00") };
+    const asked = item.checkInDays ?? UNDATED_CHECK_DAYS;
+    const days = Number.isFinite(asked) ? Math.min(Math.max(Math.round(asked), 1), MAX_CHECK_DAYS) : UNDATED_CHECK_DAYS;
+    return { dueAt: null, dueHasTime: false, remindAt: at(addDays(today, days), "10:00") };
   }
   const due = item.time ? at(item.date, item.time) : null;
   let candidates: Date[];

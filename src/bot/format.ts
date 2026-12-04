@@ -37,6 +37,18 @@ export function formatDate(date: Date, timeZone: string, withTime = true): strin
   });
 }
 
+/** A date as formatDate writes it, with its year when that is not this year: a reminder may be due months ahead. */
+export function formatDateYear(date: Date, timeZone: string, withTime = true): string {
+  const year = (moment: Date) => moment.toLocaleDateString("en-CA", { timeZone }).slice(0, 4);
+  return date.toLocaleString("en-GB", {
+    day: "numeric",
+    month: "short",
+    ...(year(date) === year(new Date()) ? {} : { year: "numeric" }),
+    ...(withTime ? { hour: "2-digit", minute: "2-digit" } : {}),
+    timeZone,
+  });
+}
+
 function groupFacts(facts: Fact[]): Map<FactKind, Fact[]> {
   const grouped = new Map<FactKind, Fact[]>();
   for (const fact of facts) grouped.set(fact.kind, [...(grouped.get(fact.kind) ?? []), fact]);
