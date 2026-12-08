@@ -212,7 +212,7 @@ describe.skipIf(!DATABASE_URL)("memory of the conversation", () => {
       // What it can and cannot do comes from the one list the weekly idea reads as well.
       for (const text of [...capabilityLines(), ...limitLines()]) expect(about).toContain(text);
       expect(about).toContain("- Project changes from the chat (since 12 Nov 2026): a project's authors change its tagline, status, stack and links by asking you plainly");
-      expect(about).toContain("- You cannot see photos, screenshots");
+      expect(about).toContain("- You look at a picture only when it takes part in the question");
       expect(about).toContain("/forgetme");
       expect(about).toContain("In the catalog you are the project Waggle: #2 of 2, 0 rating points, 0 vote(s).");
 

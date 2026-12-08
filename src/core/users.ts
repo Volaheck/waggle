@@ -265,8 +265,8 @@ async function dropCardRequests(tx: Queryable, userId: number, chatId: number | 
 
 /**
  * /forgetme and "stop collecting" in one chat (or, without a chat id, everywhere). With `messages` the text of
- * the person's messages is blanked too, and so is the text of the bot's answers to them (an interjection's copy in
- * its log included) and of the reminders it delivered to them in the chat.
+ * the person's messages is blanked too, and their pictures' file ids dropped, and so is the text of the bot's answers
+ * to them (an interjection's copy in its log included) and of the reminders it delivered to them in the chat.
  */
 export async function forgetUser(sql: Sql, userId: number, options: { chatId?: number; messages: boolean }): Promise<void> {
   const scope = options.chatId ?? null;
@@ -296,7 +296,7 @@ export async function forgetUser(sql: Sql, userId: number, options: { chatId?: n
       WHERE answer.from_bot AND asked.chat_id = answer.chat_id AND asked.msg_id = answer.reply_to_msg_id
         AND asked.user_id = ${userId} AND (${scope}::bigint IS NULL OR answer.chat_id = ${scope}::bigint)`;
     await tx`
-      UPDATE messages SET text = '', extracted_at = now()
+      UPDATE messages SET text = '', image_file_id = NULL, extracted_at = now()
       WHERE user_id = ${userId} AND (${scope}::bigint IS NULL OR chat_id = ${scope}::bigint)`;
   });
 }

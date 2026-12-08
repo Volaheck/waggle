@@ -25,6 +25,7 @@ import { chatEndUserId, monthSpendUsd, PREMIUM_REPLY_PURPOSE, recordUsage } from
 import type { MemberReminder } from "../core/member-reminders.js";
 import { mergeSeedUser, rankCards, unlinkedCards, type UnlinkedCard } from "../core/merge.js";
 import { saveMessage, updateEditedMessage } from "../core/messages.js";
+import { imageOf } from "../core/pictures.js";
 import { catchupFor } from "../core/chronicle.js";
 import { escapeHtml, nameKey, truncate } from "../core/text.js";
 import { accountByUsername, fullName, getUser, markLeft, SERVICE_TG_IDS, type User } from "../core/users.js";
@@ -60,6 +61,8 @@ export interface BotDeps {
   anthropic?: Anthropic;
   /** Tests shorten the answers' rate limits. */
   answerLimits?: AssistantDeps["limits"];
+  /** Tests stand in for the download of a picture. */
+  fetchImage?: AssistantDeps["fetchImage"];
   /** Tests shorten the time between two looks at a chat for an interjection. */
   interjectionDebounceMs?: number;
   /** Tests stand in for Telegram here: installed first, so the log of the bot's own messages runs on top of it. */
@@ -240,7 +243,7 @@ export function createBot(deps: BotDeps): {
   const { sql, config } = deps;
   // Answers are off without a key or with a zero cap; a mention then gets the help text instead.
   const answers =
-    deps.anthropic && config.REPLIES_MONTHLY_BUDGET_USD > 0 ? createAssistant({ sql, anthropic: deps.anthropic, config, limits: deps.answerLimits }) : undefined;
+    deps.anthropic && config.REPLIES_MONTHLY_BUDGET_USD > 0 ? createAssistant({ sql, anthropic: deps.anthropic, config, limits: deps.answerLimits, fetchImage: deps.fetchImage }) : undefined;
   /** Whether an account may ask for, or take back, a wish for the whole chat: one of its Telegram admins, or a bot owner. */
   const mayAskForChat = async (chatId: number, tgId: number) => config.ADMIN_TG_IDS.includes(tgId) || (await membership.isChatAdmin(chatId, tgId));
   // Every message addressed to the bot is first checked for a request about the sender's own card (see self-edits.ts).
@@ -695,7 +698,7 @@ export function createBot(deps: BotDeps): {
   bot.on("edited_message", async (ctx, next) => {
     const edited = ctx.editedMessage;
     if (isGroup(ctx) && edited.edit_date) {
-      await updateEditedMessage(sql, ctx.chat.id, edited.message_id, messageText(edited), new Date(edited.edit_date * 1000));
+      await updateEditedMessage(sql, ctx.chat.id, edited.message_id, messageText(edited), new Date(edited.edit_date * 1000), imageOf(edited), mediaTypeOf(edited));
     }
     return next();
   });
@@ -731,6 +734,8 @@ export function createBot(deps: BotDeps): {
             forwardSource: forwardSourceOf(message),
             mediaType: mediaTypeOf(message),
             threadId: message.is_topic_message ? (message.message_thread_id ?? null) : null,
+            image: imageOf(message),
+            mediaGroupId: message.media_group_id ?? null,
           });
           // A member who mentions the bot or replies to it gets an answer, in the background (see assistant.ts); any
           // other message of a member may be the moment to speak up uninvited (see interjector.ts). A redelivered

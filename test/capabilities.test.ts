@@ -62,6 +62,7 @@ describe("what the bot can and cannot do", () => {
     expect(shipped).toEqual({
       answers: "2026-11-09",
       calledIn: "2026-11-23",
+      pictures: "2026-12-08",
       reactions: "2026-11-23",
       taskMode: "2026-11-12",
       codeFiles: "2026-11-23",
@@ -92,12 +93,15 @@ describe("what the bot can and cannot do", () => {
     });
   });
 
-  it("says it writes code and specs but never runs code, sees no images or files, and sends only text and its long code as a file", () => {
+  it("says it writes code and specs but never runs code, looks at pictures only when asked, and sends only text and its long code as a file", () => {
     expect(CAPABILITIES.taskMode.does).toContain("write code or a spec");
     expect(CAPABILITIES.taskMode.limits).toContain("you never run the code you write");
     expect(LIMITS.runningCode).toContain("You cannot run, test or deploy code");
-    expect(LIMITS.images).toContain("You cannot see photos, screenshots");
-    expect(LIMITS.images).toContain("say plainly that you can't see it, and never guess what it shows");
+    expect(LIMITS.images).toContain("You look at a picture only when it takes part in the question");
+    expect(LIMITS.images).toContain("Of a video or a GIF you see only its still frame");
+    expect(LIMITS.images).toContain("say plainly that you can't see or hear it, and never guess what it holds");
+    expect(CAPABILITIES.pictures.limits).toContain("only when it takes part in the question, never on your own");
+    expect(CAPABILITIES.pictures.limits).toContain("never who a person is from their face");
     expect(LIMITS.sendingFiles).toBe("You send text messages, and the long code of an answer as a file beside one: no other files, images, stickers, polls or widgets.");
   });
 
@@ -189,7 +193,7 @@ describe("what the bot can and cannot do", () => {
     expect(IDEA_SYSTEM_PROMPT).toContain("from before the day something shipped shows only that it was missing then: it is no evidence that it is missing now");
   });
 
-  it("marks what a question carries, which the bot cannot see", () => {
+  it("marks what a question carries", () => {
     const from = { id: 7, is_bot: false, first_name: "Bob" };
     const photo = { message_id: 1, date: 0, chat: { id: -1, type: "supergroup" }, from, caption: "что на скрине?", photo: [{ file_id: "x", file_unique_id: "x", width: 1, height: 1 }] } as unknown as Message;
     expect(questionBlock({ message: photo, from }, "что на скрине?")).toBe('<question from="Bob" media="photo">\nчто на скрине?\n</question>');

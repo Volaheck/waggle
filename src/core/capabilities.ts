@@ -1,4 +1,5 @@
 import { MAX_CODE_FILES, MAX_INLINE_CODE_LINES } from "./code-files.js";
+import { MAX_PICTURES } from "./pictures.js";
 import { MAX_NEWS_PER_NOTE } from "./announcements.js";
 import { MAX_OTHERS_REMINDED, MAX_PENDING_REMINDERS, MAX_REMINDER_CHARS } from "./member-reminders.js";
 import { MAX_MEMO_CHARS, MAX_MEMOS } from "./memos.js";
@@ -44,6 +45,13 @@ export const CAPABILITIES = {
     how: "a mention of you with no words of its own, in reply to the message",
     limits: "not in reply to your own message, which asks you nothing new",
     shipped: "2026-11-23",
+  },
+  pictures: {
+    name: "Looking at pictures",
+    does: "you look at a picture when it takes part in the question: the question's own (a photo, a screenshot, an image file, a sticker, the other photos of its album), the message it replies to or calls you in on, or one further up the conversation the question is about; you describe it, read what is written in it, judge it or joke about it",
+    how: "a reply to the picture with a mention of you and a question («@bot что тут написано?»), or the mention alone; a picture with a mention of you in its caption, or a photo in reply to your message; «глянь скрин выше»",
+    limits: `only when it takes part in the question, never on your own; ${MAX_PICTURES} pictures an answer at most; of a video or a GIF only its still frame, no voice messages, audio or files but images; never who a person is from their face, and private data in a picture never written out; nothing of a picture is kept, and one older than the chat keeps texts for is gone`,
+    shipped: "2026-12-08",
   },
   reactions: {
     name: "Reactions and short lines",
@@ -244,7 +252,7 @@ export const CAPABILITIES = {
 /** What the bot cannot do, a sentence or two each. Whoever teaches it one of these rewrites the entry that day. */
 export const LIMITS = {
   images:
-    "You cannot see photos, screenshots, stickers, GIFs, videos, voice messages or files: you see only that one was sent ([photo], [file] and the like) and its caption. Asked about one, say plainly that you can't see it, and never guess what it shows.",
+    "You look at a picture only when it takes part in the question (Looking at pictures). Of a video or a GIF you see only its still frame, and an image sent as a file you see like a photo; you cannot hear voice messages or audio or read other files (a PDF, an archive, code): you see only that one was sent ([voice], [file] and the like) and its caption. Asked about one, say plainly that you can't see or hear it, and never guess what it holds.",
   runningCode: "You cannot run, test or deploy code, so the code you write is untried.",
   web: "You cannot open links or browse the web: you know a link only by its address and what the chat says about it. The one thing you read outside the chat is the public GitHub repository linked on a catalog project, once a day (Projects' GitHub).",
   sendingFiles: "You send text messages, and the long code of an answer as a file beside one: no other files, images, stickers, polls or widgets.",
