@@ -85,8 +85,14 @@ export interface ReplyContextOptions {
   insultMotif: string;
   /** The question is one more line of banter in a row: the answer is one short line (assistant.ts). */
   shortLine?: boolean;
+  /**
+   * How many days message texts are kept (MESSAGE_RETENTION_DAYS). A message of the bot's own replied to after its text
+   * has gone with age is quoted from Telegram's copy; without this, it is not.
+   */
+  retentionDays?: number;
 }
 
+const DAY_MS = 24 * 60 * 60_000;
 const CONTEXT_MESSAGES = 30;
 const CHRONICLE_DAYS = 30;
 const CHRONICLE_ENTRIES = 40;
@@ -318,6 +324,14 @@ function currentSegment(newestFirst: ContextMessage[]): ContextMessage[] {
 }
 
 const MESSAGE_COLUMNS = "m.msg_id, m.sent_at, m.text, m.media_type, m.reply_to_bot, m.reply_to_msg_id, m.from_bot, m.is_forward, m.user_id, u.display_name";
+
+/** Whether the message a bot's message answered is of a member who has since asked not to be kept in this chat. */
+async function answeredForgotten(sql: Sql, chatId: number, chain: ContextMessage[], botMessage: ContextMessage): Promise<boolean> {
+  const answered = chain.find((row) => row.msg_id === botMessage.reply_to_msg_id);
+  if (!answered?.user_id) return false;
+  const [member] = await sql<{ opted_out: boolean }[]>`SELECT opted_out FROM members WHERE chat_id = ${chatId} AND user_id = ${answered.user_id}`;
+  return member?.opted_out === true;
+}
 
 /** The messages the question replies to, up to the root of the conversation, root first; the bot's own included. */
 async function replyChain(sql: Sql, chatId: number, parentId: number): Promise<ContextMessage[]> {
@@ -1007,8 +1021,20 @@ export async function buildReplyContext(sql: Sql, question: Question, options: R
     parentRow?.user_id ??
     (replied?.from && !replied.from.is_bot && !SERVICE_TG_IDS.includes(replied.from.id) ? people.find((person) => person.tg_id === replied.from!.id)?.id : undefined);
   if (parentAuthor !== undefined && !focus.has(parentAuthor) && byId.has(parentAuthor)) focus.set(parentAuthor, "replied to");
+  const repliedToBot = replied?.from?.id === me.id;
+  const telegramCopy = replied ? (replied.text ?? replied.caption ?? "") : "";
+  // A replied-to message whose words are no longer kept, though Telegram still passes them along.
+  const parentGone = Boolean(replied && parentRow && !parentRow.text.trim() && telegramCopy.trim() && !skipped.includes(replied.message_id));
+  // The bot's own message gone with age is still its own words: Telegram's copy stands in, unless it answered someone
+  // who has since asked to be forgotten (their answers go with their messages) or went with a /forgetme before its time.
+  const ownGoneWithAge =
+    parentGone &&
+    repliedToBot &&
+    options.retentionDays !== undefined &&
+    now.getTime() - new Date(parentRow!.sent_at).getTime() >= options.retentionDays * DAY_MS &&
+    !(await answeredForgotten(sql, chatId, chain, parentRow!));
   // Telegram's copy of a replied-to message that is not stored still says who and what the question is about.
-  const unstoredParent = replied && !parentStored ? (replied.text ?? replied.caption ?? "") : "";
+  const unstoredParent = replied && (!parentStored || ownGoneWithAge) ? telegramCopy : "";
   // What the question is about comes from members' own words up the thread and from the message it replies to, whoever
   // wrote that. The bot's earlier lines further up never make a person or a project the subject, and never shield a
   // word of theirs from wearing out: a motif of its own would otherwise feed itself down a long chain of replies.
@@ -1161,9 +1187,11 @@ export async function buildReplyContext(sql: Sql, question: Question, options: R
   const catalogIndex = projects.findIndex((project) => [slugify(me.first_name), "waggle"].includes(project.slug) || project.name.toLowerCase() === me.first_name.toLowerCase());
 
   const threadLines = thread.map((row) => messageLine(row, clock, THREAD_CHARS));
-  const repliedToBot = replied?.from?.id === me.id;
   if (replied && unstoredParent.trim() && !repliedToBot) {
     threadLines.push(`[${replied.message_id} ${timeLabel(new Date(replied.date * 1000), clock)}] ${safe(authorOf(replied, me))}: ${line(unstoredParent, THREAD_CHARS)}`);
+  } else if (replied && parentGone && !unstoredParent) {
+    // Whose it was and when, so the answer says its words are gone instead of guessing what the question is about.
+    threadLines.push(`[${replied.message_id} ${timeLabel(new Date(replied.date * 1000), clock)}] ${safe(authorOf(replied, me))}: (its text is kept no longer)`);
   }
   const forgotten = new Set(blanked.map((row) => row.msg_id));
   const earlierAnswers = answers.filter((answer) => answer.msgId === undefined || (!visibleIds.has(answer.msgId) && !forgotten.has(answer.msgId)));
@@ -1235,7 +1263,7 @@ export async function buildReplyContext(sql: Sql, question: Question, options: R
       ? `<your_recent_answers>\n${earlierAnswers.map((answer) => `- to ${safe(answer.to)}: ${line(answer.text, 600)}`).join("\n")}\n</your_recent_answers>`
       : "",
     threadLines.length ? `<thread note="the messages the question replies to, root first">\n${threadLines.join("\n")}\n</thread>` : "",
-    // A message of the bot's from before it kept its own messages: Telegram's copy stands in.
+    // A message of the bot's that is not stored, or whose text has gone with age: Telegram's copy stands in.
     repliedToBot && unstoredParent ? `<your_message_they_reply_to>\n${line(unstoredParent, 1500)}\n</your_message_they_reply_to>` : "",
     question.cardChange
       ? `<card_change note="what the bot did, or did not do, about this message's request to change the sender's card or a project of theirs, to remind them of something or to do something for them later, and whether its own reply already said so">${line(question.cardChange, 1000)}</card_change>`

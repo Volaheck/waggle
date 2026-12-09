@@ -785,6 +785,7 @@ export function createAssistant(deps: AssistantDeps): Assistant {
         recentAnswers: answersIn.get(chatId) ?? [],
         insultMotif,
         shortLine,
+        retentionDays: config.MESSAGE_RETENTION_DAYS,
       });
       const messages: Anthropic.MessageParam[] = [
         { role: "user", content: [...promptContent(parts), ...pictureBlocks(seen), ...(retry ? [{ type: "text" as const, text: `\n\n${retry}` }] : [])] },

@@ -289,6 +289,34 @@ describe.skipIf(!DATABASE_URL)("memory of the conversation", () => {
       expect(fallback).not.toContain("<thread");
     });
 
+    it("quotes its own message gone with age from Telegram's copy, and says a member's is kept no longer", async () => {
+      const chat = await newChat();
+      const kit = await member(chat, "Kit");
+      const bob = await member(chat, "Bob");
+      const long = new Date(Date.now() - 30 * DAY);
+      const asked = await say(chat, kit, "ты кто по роду?", { at: long });
+      const answer = await botSays(chat, "сама не знаю", { replyTo: asked, at: new Date(long.getTime() + MINUTE) });
+      const said = await say(chat, kit, "старая мысль", { at: long });
+      await sql`UPDATE messages SET text = '' WHERE chat_id = ${chat} AND msg_id IN (${asked}, ${answer}, ${said})`;
+      const copy = (msgId: number, from: object, text: string) => ({ message_id: msgId, date: Math.floor(long.getTime() / 1000), chat: { id: chat, type: "supergroup", title: "Hive" }, from, text });
+      const options = { timezone: "UTC", model: "claude-opus-5-5", ownerTgIds: [OWNER], recentAnswers: [], insultMotif: "the scrolls are sealed", retentionDays: 7 };
+      const ask = (parent: object) => buildReplyContext(sql, asking(chat, bob, "@waggle_test_bot ну и где тут «сама»?", { reply_to_message: parent }), options).then(promptText);
+
+      expect(block(await ask(copy(answer, me, "сама не знаю")), "your_message_they_reply_to")).toBe("сама не знаю");
+      // A member's words gone with age stay gone: the answer hears only that they were there.
+      const theirs = await ask(copy(said, { id: kit.tg_id, is_bot: false, first_name: "Kit" }, "старая мысль"));
+      expect(theirs).not.toContain("старая мысль");
+      expect(block(theirs, "thread")).toMatch(new RegExp(`^\\[${said} .*\\] Kit: \\(its text is kept no longer\\)$`));
+      // Nor does an answer to someone who asked to be forgotten come back, nor one younger than the texts are kept.
+      await sql`UPDATE members SET opted_out = true WHERE chat_id = ${chat} AND user_id = ${kit.id}`;
+      const forgotten = await ask(copy(answer, me, "сама не знаю"));
+      expect(forgotten).not.toContain("сама не знаю");
+      expect(block(forgotten, "thread")).toContain("(its text is kept no longer)");
+      await sql`UPDATE members SET opted_out = false WHERE chat_id = ${chat} AND user_id = ${kit.id}`;
+      await sql`UPDATE messages SET sent_at = now() - interval '1 day' WHERE chat_id = ${chat} AND msg_id = ${answer}`;
+      expect(await ask(copy(answer, me, "сама не знаю"))).not.toContain("сама не знаю");
+    });
+
     it("gives the people in focus their whole card with dates, their projects, their talks with the bot and their topics", async () => {
       const chat = await newChat();
       const kit = await member(chat, "Kit", { username: "kit_k" });

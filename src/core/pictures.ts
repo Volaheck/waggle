@@ -123,6 +123,13 @@ export function sniffImage(bytes: Uint8Array): SeenImage["mediaType"] | null {
   return null;
 }
 
+/** What went wrong with a download, by name and code only: the message of an error may hold the link, and the token in it. */
+function failure(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown error";
+  const code = (error.cause as { code?: unknown } | undefined)?.code;
+  return typeof code === "string" && /^[A-Z_]+$/.test(code) ? `${error.name} ${code}` : error.name;
+}
+
 /** For Telegram's answer about the file and for the download, each. */
 const DOWNLOAD_TIMEOUT_MS = 15_000;
 
@@ -135,11 +142,16 @@ export function telegramImageFetcher(token: string): ImageFetcher {
     // grammY types the signal with its own AbortSignal shim; the platform's one is what it is given at run time.
     const file = await api.getFile(fileId, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) as unknown as Parameters<Api["getFile"]>[1]);
     if (!file.file_path || (file.file_size ?? 0) > MAX_IMAGE_BYTES) return null;
+    const download = () => fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
     let response: Response;
     try {
-      response = await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+      // A dropped connection (fetch's TypeError) is tried once more; a timeout is not.
+      response = await download().catch((error: unknown) => {
+        if (error instanceof TypeError) return download();
+        throw error;
+      });
     } catch (error) {
-      throw new Error(`the download failed (${error instanceof Error ? error.name : "unknown error"})`);
+      throw new Error(`the download failed (${failure(error)})`);
     }
     if (!response.ok) {
       await response.body?.cancel();

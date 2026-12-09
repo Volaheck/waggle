@@ -1,14 +1,14 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Api } from "grammy";
 import type { Message, UserFromGetMe } from "grammy/types";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LOOK_TOOL, pictureBlocks, replySystemPrompt, showsPicture } from "../src/bot/assistant.js";
 import { createBot } from "../src/bot/bot.js";
 import { registerChat, setChatStatus } from "../src/core/chats.js";
 import type { Config } from "../src/core/config.js";
 import { createSql, migrate, type Sql } from "../src/core/db.js";
 import { clearExpiredTexts } from "../src/core/messages.js";
-import { imageOf, MAX_PICTURES, pictureLabel, sniffImage, type SeenImage } from "../src/core/pictures.js";
+import { imageOf, MAX_PICTURES, pictureLabel, sniffImage, telegramImageFetcher, type SeenImage } from "../src/core/pictures.js";
 import { forgetUser, resolveUser } from "../src/core/users.js";
 
 const DATABASE_URL = process.env.TEST_DATABASE_URL;
@@ -75,6 +75,30 @@ describe("what a message carries to look at", () => {
     const quote = { external_reply: { origin: { type: "user", date: 0, sender_user: { id: 8, is_bot: false, first_name: "Kit" } }, photo: photo("q") } };
     expect(showsPicture({ ...base, ...quote, ...mention } as unknown as Message, me)).toBe(true);
     expect(showsPicture({ ...base, ...quote, caption: "смотри" } as unknown as Message, me)).toBe(false);
+  });
+
+  describe("the download", () => {
+    // A PNG header: the signature, then an IHDR chunk of 640×480.
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 2, 128, 0, 0, 1, 224, 8, 2, 0, 0, 0]);
+    const api = { getFile: async () => ({ file_id: "f", file_unique_id: "f", file_path: "photos/f.png", file_size: png.length }) } as unknown as Api;
+    const dropped = () => Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET", message: "socket hang up at https://api.telegram.org/file/bot123:SECRET/x" } });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("tries a dropped connection once more", async () => {
+      const fetch = vi.fn().mockRejectedValueOnce(dropped()).mockResolvedValueOnce(new Response(png));
+      vi.stubGlobal("fetch", fetch);
+      expect(await telegramImageFetcher("123:SECRET")(api, "f")).toEqual({ mediaType: "image/png", data: Buffer.from(png).toString("base64") });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("says what went wrong by its code, never with the link that holds the token", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(dropped()));
+      await expect(telegramImageFetcher("123:SECRET")(api, "f")).rejects.toThrow(/^the download failed \(TypeError ECONNRESET\)$/);
+      const timeout = vi.fn().mockRejectedValue(new DOMException("timed out", "TimeoutError"));
+      vi.stubGlobal("fetch", timeout);
+      await expect(telegramImageFetcher("123:SECRET")(api, "f")).rejects.toThrow("the download failed (TimeoutError)");
+      expect(timeout).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("names no message for a quote from another chat, and says why a picture is not shown", () => {
