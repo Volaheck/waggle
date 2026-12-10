@@ -81,7 +81,8 @@ jobs:
           ssh "$TARGET" "set -eu
             test -x /opt/edge/bin/edge-site || { echo '::error::/opt/edge/bin/edge-site is missing (docs/DEPLOY.md)'; exit 1; }
             test -f /opt/edge/caddy/sites/$EDGE_SITE.caddy || { echo '::error::the edge has no slot for $EDGE_SITE (docs/DEPLOY.md)'; exit 1; }
-            docker network inspect edge >/dev/null 2>&1 || { echo '::error::Docker network edge is missing (docs/DEPLOY.md)'; exit 1; }"
+            docker network inspect edge >/dev/null 2>&1 || { echo '::error::Docker network edge is missing (docs/DEPLOY.md)'; exit 1; }
+            test \"\$(docker inspect -f '{{.State.Running}}' edge-caddy 2>/dev/null)\" = true || { echo '::error::edge-caddy is not running (docs/DEPLOY.md)'; exit 1; }"
 
       # The server owns .env (database password, public URL), docker-compose.override.yml (how the
       # server's reverse proxy reaches the bot), backups and private data — never overwrite them.
