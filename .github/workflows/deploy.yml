@@ -40,6 +40,8 @@ jobs:
       cancel-in-progress: false
     env:
       DEPLOY_DIR: ${{ vars.DEPLOY_DIR || 'waggle' }}
+      # Set the EDGE_SITE repository variable (e.g. "waggle") when the server runs the shared edge proxy (docs/DEPLOY.md).
+      EDGE_SITE: ${{ vars.EDGE_SITE }}
       TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
@@ -71,6 +73,15 @@ jobs:
           printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -H "${{ secrets.DEPLOY_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+
+      # Before anything is shipped, so a server without the edge fails here with production untouched.
+      - name: Check the edge proxy is ready
+        if: steps.fresh.outputs.ship == 'true' && env.EDGE_SITE != ''
+        run: |
+          ssh "$TARGET" "set -eu
+            test -x /opt/edge/bin/edge-site || { echo '::error::/opt/edge/bin/edge-site is missing (docs/DEPLOY.md)'; exit 1; }
+            test -f /opt/edge/caddy/sites/$EDGE_SITE.caddy || { echo '::error::the edge has no slot for $EDGE_SITE (docs/DEPLOY.md)'; exit 1; }
+            docker network inspect edge >/dev/null 2>&1 || { echo '::error::Docker network edge is missing (docs/DEPLOY.md)'; exit 1; }"
 
       # The server owns .env (database password, public URL), docker-compose.override.yml (how the
       # server's reverse proxy reaches the bot), backups and private data — never overwrite them.
@@ -118,7 +129,7 @@ jobs:
       - name: Build and restart
         if: steps.fresh.outputs.ship == 'true'
         run: |
-          ssh "$TARGET" bash -s -- "$DEPLOY_DIR" "${SHA:0:12}" <<'REMOTE'
+          ssh "$TARGET" bash -s -- "$DEPLOY_DIR" "${SHA:0:12}" "$EDGE_SITE" <<'REMOTE'
           # The script arrives on stdin, and a command that reads stdin (docker compose run/exec do) would swallow
           # the rest of it: bash would then stop early and still report success. So the whole script is one function,
           # read completely before it runs, and what it starts gets /dev/null as stdin.
@@ -126,6 +137,7 @@ jobs:
             set -euo pipefail
             cd "$1"
             release="$2"
+            edge_site="${3:-}"  # ssh drops an empty argument
             grep -q '^POSTGRES_PASSWORD=.' .env || { echo '::error::POSTGRES_PASSWORD is missing in the server .env'; exit 1; }
             # docker compose picks up docker-compose.override.yml by itself when it exists.
 
@@ -176,6 +188,12 @@ jobs:
               exit 1
             fi
             docker compose ps
+            if [ -n "$edge_site" ]; then
+              # The bot's host in the shared edge proxy. A file the edge refuses is not kept, the previous one keeps serving.
+              host=$(sed -n 's#^PUBLIC_URL=[a-z]*://\([^/:]*\).*#\1#p' .env | tail -n 1)
+              [ -n "$host" ] || { echo '::error::PUBLIC_URL is missing in the server .env, so the edge site has no host'; exit 1; }
+              sed "s|{\$PUBLIC_HOST}|$host|g" deploy/edge.caddy | /opt/edge/bin/edge-site "$edge_site"
+            fi
             docker image prune -f >/dev/null
           }
           deploy "$@" </dev/null

@@ -1,0 +1,6 @@
+# The bot's site in a shared edge proxy (docs/DEPLOY.md, "Shared edge proxy"). The deploy replaces {$PUBLIC_HOST}
+# with the host of PUBLIC_URL from the server .env and installs the file with /opt/edge/bin/edge-site.
+{$PUBLIC_HOST} {
+	encode zstd gzip
+	reverse_proxy waggle-bot:8787
+}

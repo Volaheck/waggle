@@ -32,7 +32,22 @@
        name: my-proxy_default
    ```
 
-   The proxy then forwards your domain to `waggle-bot:8787`.
+   The proxy then forwards your domain to `waggle-bot:8787`. On a host with the shared edge proxy below, `name` is `edge`.
+
+## Shared edge proxy (optional)
+
+When several projects share one host, a project-neutral Caddy (the "edge", `/opt/edge`) can own ports 80/443 and TLS while
+each project ships its own site file. Set the repository variable `EDGE_SITE` (for example `waggle`) and every deploy:
+
+1. checks, before shipping anything, that `/opt/edge/bin/edge-site`, the slot `/opt/edge/caddy/sites/$EDGE_SITE.caddy`
+   and the Docker network `edge` exist;
+2. after the new release is healthy, fills the host of `PUBLIC_URL` into `deploy/edge.caddy` and installs it with
+   `/opt/edge/bin/edge-site $EDGE_SITE`, which reloads the edge. A file the edge refuses is put back to the previous one,
+   which keeps serving, and the deploy fails.
+
+The server side: the override above with `name: edge`, and a slot file created once by root
+(`touch /opt/edge/caddy/sites/waggle.caddy && chown <deploy user> /opt/edge/caddy/sites/waggle.caddy`). Without `EDGE_SITE`
+the deploy does neither step.
 
 ## GitHub secrets
 
@@ -56,6 +71,8 @@ The bot token, API key and owner IDs are written into the server's `.env` on eve
 3. Writes the secrets into `.env`.
 4. Builds the new image, tags the running one as `waggle-bot-bot:previous` and dumps the database to `backups/pre-deploy-<time>-<commit>.dump` (the last 10 are kept).
 5. `docker compose up -d --wait` — migrations run when the bot starts. If the new release does not become healthy, the previous image is started again and the job fails; its log says whether the new release had already migrated the database. Container logs stay on the server (`docker compose logs bot`): the Actions logs of a public repository are public.
+
+6. With `EDGE_SITE` set, installs the bot's site in the shared edge proxy (see above).
 
 Deploys never overlap, and one that has started always finishes.
 
