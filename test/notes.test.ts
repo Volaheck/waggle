@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Message, UserFromGetMe } from "grammy/types";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { signInitData } from "../src/api/init-data.js";
 import { createApi } from "../src/api/server.js";
 import { createBot } from "../src/bot/bot.js";
@@ -839,33 +839,41 @@ describe.skipIf(!DATABASE_URL)("notes, themes and the hidden layer", () => {
 
   describe("the answer context", () => {
     it("knows whose «завтра» it is: each one's own clock, their today and tomorrow, and their messages in their time", async () => {
-      const chat = await newChat();
-      const lee = await member(chat, "Lee");
-      const dana = await member(chat, "Dana");
-      const bob = await member(chat, "Bob");
-      await proposeFact(sql, { chatId: chat, userId: lee.id, kind: "timezone", value: "Китай", confidence: 1, sourceMsgIds: [], source: "user" });
-      await proposeFact(sql, { chatId: chat, userId: dana.id, kind: "timezone", value: "Канада", confidence: 1, sourceMsgIds: [], source: "user" });
-      await sql`UPDATE facts SET zones = '{Asia/Shanghai}' WHERE chat_id = ${chat} AND user_id = ${lee.id}`;
-      await sql`UPDATE facts SET zones = '{America/St_Johns,America/Halifax,America/Toronto,America/Winnipeg,America/Edmonton,America/Vancouver}' WHERE chat_id = ${chat} AND user_id = ${dana.id}`;
-      await say(chat, lee, "завтра выкачу релиз", { at: new Date(Date.now() - HOUR) });
-      await say(chat, bob, "посмотрим", { at: new Date(Date.now() - HOUR / 2) });
+      // A morning in UTC, when the chat's day and Lee's are the same: in the evening Lee's day is the next one, and the
+      // lines carry dates. Only Date is faked, so the database client's timers keep running.
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-10T06:00:00Z"));
+      try {
+        const chat = await newChat();
+        const lee = await member(chat, "Lee");
+        const dana = await member(chat, "Dana");
+        const bob = await member(chat, "Bob");
+        await proposeFact(sql, { chatId: chat, userId: lee.id, kind: "timezone", value: "Китай", confidence: 1, sourceMsgIds: [], source: "user" });
+        await proposeFact(sql, { chatId: chat, userId: dana.id, kind: "timezone", value: "Канада", confidence: 1, sourceMsgIds: [], source: "user" });
+        await sql`UPDATE facts SET zones = '{Asia/Shanghai}' WHERE chat_id = ${chat} AND user_id = ${lee.id}`;
+        await sql`UPDATE facts SET zones = '{America/St_Johns,America/Halifax,America/Toronto,America/Winnipeg,America/Edmonton,America/Vancouver}' WHERE chat_id = ${chat} AND user_id = ${dana.id}`;
+        await say(chat, lee, "завтра выкачу релиз", { at: new Date(Date.now() - HOUR) });
+        await say(chat, bob, "посмотрим", { at: new Date(Date.now() - HOUR / 2) });
 
-      const context = await buildReplyContext(sql, asking(chat, lee, "@waggle_test_bot что у меня завтра? и как там Dana?"), {
-        timezone: "Europe/Warsaw", model: "claude-opus-5-5", ownerTgIds: [OWNER], recentAnswers: [], insultMotif: "the scrolls are sealed",
-      }).then(promptText);
-      const times = block(context, "local_times")!;
-      const shanghai = (at: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", weekday: "short", day: "numeric", month: "short" }).format(at);
-      const [year, month, day] = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" }).split("-").map(Number) as [number, number, number];
-      const tomorrow = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" }).format(new Date(Date.UTC(year, month - 1, day + 1, 12)));
-      expect(times).toMatch(/^- the chat: \w{3} \d{1,2} \w{3}, \d{2}:\d{2}, Europe\/Warsaw; today /);
-      expect(times).toContain(`- Lee, asking: `);
-      expect(times).toMatch(/Asia\/Shanghai \(from the place on their card, «Китай»\), \d+ h ahead of the chat/);
-      expect(times).toContain(`their today ${shanghai(new Date())}, their tomorrow ${tomorrow}`);
-      expect(times).toContain("- Dana, named: unknown: their card says «Канада», which spans 6 time zones, and nothing on it tells which yet, so the chat's time stands in");
-      // Lee's message carries Lee's own time; Bob's, in the chat's zone, only the chat's.
-      const recent = block(context, "recent_messages")!;
-      expect(recent).toMatch(/\[\d+ \d{2}:\d{2}, (?:\w{3} \d{1,2} \w{3} )?\d{2}:\d{2} their time\] Lee: завтра выкачу релиз/);
-      expect(recent).toMatch(/\[\d+ \d{2}:\d{2}\] Bob: посмотрим/);
+        const context = await buildReplyContext(sql, asking(chat, lee, "@waggle_test_bot что у меня завтра? и как там Dana?"), {
+          timezone: "Europe/Warsaw", model: "claude-opus-5-5", ownerTgIds: [OWNER], recentAnswers: [], insultMotif: "the scrolls are sealed",
+        }).then(promptText);
+        const times = block(context, "local_times")!;
+        const shanghai = (at: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", weekday: "short", day: "numeric", month: "short" }).format(at);
+        const [year, month, day] = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" }).split("-").map(Number) as [number, number, number];
+        const tomorrow = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" }).format(new Date(Date.UTC(year, month - 1, day + 1, 12)));
+        expect(times).toMatch(/^- the chat: \w{3} \d{1,2} \w{3}, \d{2}:\d{2}, Europe\/Warsaw; today /);
+        expect(times).toContain(`- Lee, asking: `);
+        expect(times).toMatch(/Asia\/Shanghai \(from the place on their card, «Китай»\), \d+ h ahead of the chat/);
+        expect(times).toContain(`their today ${shanghai(new Date())}, their tomorrow ${tomorrow}`);
+        expect(times).toContain("- Dana, named: unknown: their card says «Канада», which spans 6 time zones, and nothing on it tells which yet, so the chat's time stands in");
+        // Lee's message carries Lee's own time; Bob's, in the chat's zone, only the chat's.
+        const recent = block(context, "recent_messages")!;
+        expect(recent).toMatch(/\[\d+ 06:00, 13:00 their time\] Lee: завтра выкачу релиз/);
+        expect(recent).toMatch(/\[\d+ 06:30\] Bob: посмотрим/);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("gives the people in focus their private notes and keeps the running jokes and corrections at hand, never an objection", async () => {
